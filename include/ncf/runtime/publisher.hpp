@@ -68,6 +68,10 @@ struct PublisherReport {
   std::uint64_t frames_sent{0};
   std::uint64_t frames_acked{0};
   std::uint64_t samples_sent{0};
+  /// Samples the coordinator took over, and samples it acknowledged without
+  /// taking them. Every acknowledgement with refused samples is also an error.
+  std::uint64_t samples_accepted{0};
+  std::uint64_t samples_refused{0};
   std::uint64_t errors{0};
   std::uint64_t fences_received{0};
   std::string detail{};

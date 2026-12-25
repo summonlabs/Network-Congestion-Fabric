@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "ncf/core/checked.hpp"
 #include "ncf/core/hash.hpp"
 
 namespace ncf {
@@ -39,6 +40,7 @@ struct Reading {
   PublisherId publisher{};
   BootId boot{};
   EvidenceGeneration generation{};
+  std::uint64_t sequence{0};
   EvidenceSnapshotId snapshot{};
   Tick observed_tick{kNoTick};
   bool degraded{false};
@@ -46,7 +48,8 @@ struct Reading {
 };
 
 /// Deterministic "which reading wins" order: newest observation, then lowest
-/// publisher identity, then highest evidence generation.
+/// publisher identity, then highest evidence generation and sequence. The content
+/// identity settles what is left, so the order of the samples never decides.
 [[nodiscard]] bool reading_better(const Reading& candidate, const Reading& incumbent) noexcept {
   if (candidate.observed_tick != incumbent.observed_tick) {
     return candidate.observed_tick > incumbent.observed_tick;
@@ -54,14 +57,13 @@ struct Reading {
   if (!(candidate.publisher == incumbent.publisher)) {
     return candidate.publisher < incumbent.publisher;
   }
-  return candidate.generation > incumbent.generation;
-}
-
-[[nodiscard]] std::string resource_detail(const char* label, ResourceId resource) {
-  std::string out(label);
-  out.append(" on ");
-  out.append(to_string(resource));
-  return out;
+  if (!(candidate.generation == incumbent.generation)) {
+    return candidate.generation > incumbent.generation;
+  }
+  if (candidate.sequence != incumbent.sequence) {
+    return candidate.sequence > incumbent.sequence;
+  }
+  return candidate.snapshot < incumbent.snapshot;
 }
 
 [[nodiscard]] Severity gate_severity(std::uint32_t agree_watch, std::uint32_t agree_congested,
@@ -171,8 +173,12 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
   rule_metrics.erase(std::unique(rule_metrics.begin(), rule_metrics.end()), rule_metrics.end());
 
   // ---- Sample admission --------------------------------------------------
-  std::map<ReadingKey, std::vector<Reading>> readings;
+  // One reading per publisher: repeated samples of one source never take the place
+  // of another source.
+  std::map<ReadingKey, std::map<PublisherId, Reading>> readings;
+  std::map<ResourceId, std::size_t> stale_by_resource;
   std::set<std::uint64_t> seen_snapshots;
+  EvidenceSnapshotId newest_snapshot{};
   const std::size_t max_conflicts = policy_limits.max_conflict_reports;
   const std::size_t max_stale = policy_limits.max_stale_reports;
 
@@ -199,6 +205,11 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
       continue;
     }
 
+    if (sample.metrics.size() > policy_limits.max_metrics_per_sample) {
+      ++outcome.evidence.samples_rejected;
+      continue;
+    }
+
     const EvidenceSnapshotId snapshot =
         sample.snapshot.valid() ? sample.snapshot : compute_snapshot_id(sample);
     if (!seen_snapshots.insert(snapshot.value()).second) {
@@ -216,7 +227,7 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
       const Tick max_age = policy.max_age_for(metric);
       const TickAge age = tick_age(request.now, sample.observed_tick);
       const bool beyond_skew = age.from_future && age.age > policy.freshness.max_future_skew_ticks;
-      const bool too_old = !age.from_future && age.age > max_age;
+      const bool too_old = !age.from_future && (age.age > max_age || sample.observed_tick == kNoTick);
       if (age.from_future) {
         // Every observation stamped ahead of the coordinator is counted as a
         // future observation, whether or not it was inside the skew bound.
@@ -225,6 +236,7 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
       if (beyond_skew || too_old) {
         refused_any = true;
         ++outcome.evidence.stale_samples;
+        ++stale_by_resource[sample.resource];
         if (outcome.evidence.stale.size() < max_stale) {
           StaleReport report;
           report.resource = sample.resource;
@@ -247,29 +259,30 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
       key.resource = sample.resource;
       key.queue = sample.queue;
       key.metric = metric;
-      std::vector<Reading>& bucket = readings[key];
-      if (bucket.size() >= limits::kMaxContradictionPeers) {
-        ++outcome.evidence.truncated_sections;
-        continue;
-      }
       Reading reading;
       reading.value = *value;
       reading.snapshot = snapshot;
       reading.publisher = sample.publisher;
       reading.boot = sample.publisher_boot;
       reading.generation = sample.generation;
+      reading.sequence = sample.sequence;
       reading.observed_tick = age.from_future ? request.now : sample.observed_tick;
       reading.degraded = sample.is_degraded();
       reading.future = age.from_future;
-      bucket.push_back(reading);
+      const auto placed = readings[key].emplace(sample.publisher, reading);
+      if (!placed.second && reading_better(reading, placed.first->second)) {
+        placed.first->second = reading;
+      }
       accepted_any = true;
     }
 
     if (accepted_any) {
       ++outcome.evidence.samples_accepted;
       const Tick candidate = sample.observed_tick;
-      if (outcome.evidence.newest_observed_tick == kNoTick || candidate > outcome.evidence.newest_observed_tick) {
+      if (outcome.evidence.newest_observed_tick == kNoTick || candidate > outcome.evidence.newest_observed_tick ||
+          (candidate == outcome.evidence.newest_observed_tick && snapshot < newest_snapshot)) {
         outcome.evidence.newest_observed_tick = candidate;
+        newest_snapshot = snapshot;
       }
       if (outcome.evidence.oldest_accepted_tick == kNoTick || candidate < outcome.evidence.oldest_accepted_tick) {
         outcome.evidence.oldest_accepted_tick = candidate;
@@ -286,15 +299,11 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
 
   for (const auto& entry : readings) {
     const ReadingKey& key = entry.first;
-    std::map<PublisherId, Reading> per_publisher;
-    for (const Reading& reading : entry.second) {
-      const auto found = per_publisher.find(reading.publisher);
-      if (found == per_publisher.end() || reading_better(reading, found->second)) {
-        per_publisher[reading.publisher] = reading;
-      }
-    }
-    if (per_publisher.empty()) {
-      continue;
+    const std::map<PublisherId, Reading>& per_publisher = entry.second;
+    if (per_publisher.size() > limits::kMaxContradictionPeers) {
+      // More publishers than the bound. The spread below still covers all of them:
+      // a disagreement must never hide behind the bound.
+      ++outcome.evidence.truncated_sections;
     }
 
     Reading winner = per_publisher.begin()->second;
@@ -467,6 +476,11 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
         ++required_present;
       }
       ++assessment.samples_considered;
+      const Tick fresh_until =
+          saturating_add(outcome_for_rule.reading.observed_tick, policy.max_age_for(rule.metric));
+      if (outcome.evidence.fresh_until_tick == kNoTick || fresh_until < outcome.evidence.fresh_until_tick) {
+        outcome.evidence.fresh_until_tick = fresh_until;
+      }
       if (outcome_for_rule.reading.future) {
         ++assessment.future_samples;
       }
@@ -521,6 +535,7 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
         binding.severe = rule.severe;
         binding.level = outcome_for_rule.upward;
         binding.required = rule.required;
+        binding.future = outcome_for_rule.reading.future;
         binding.degraded_source = outcome_for_rule.reading.degraded;
         binding.publisher = outcome_for_rule.reading.publisher;
         binding.observed_tick = outcome_for_rule.reading.observed_tick;
@@ -555,6 +570,14 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
     } else {
       assessment.coverage = ResourceCoverage::Partial;
     }
+    if (any_present) {
+      outcome.covered.emplace_back(resource, assessment.newest_snapshot);
+    }
+    const auto refused = stale_by_resource.find(resource);
+    if (refused != stale_by_resource.end()) {
+      assessment.stale_samples = refused->second;
+      assessment.stale = assessment.coverage != ResourceCoverage::Full;
+    }
   }
 
   // ---- Propagation -------------------------------------------------------
@@ -568,7 +591,7 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
   }
   if (have_topology && policy.propagation.enabled && !sources.empty()) {
     const Result<PropagationResult> propagated = PropagationEngine::propagate(
-        *context.topology, sources, policy.propagation, max_entries);
+        *context.topology, sources, policy.propagation, max_entries, policy_limits.max_paths_considered);
     if (!propagated.ok()) {
       return propagated.status();
     }
@@ -577,17 +600,18 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
     if (result.truncated) {
       ++outcome.evidence.truncated_sections;
     }
-    for (const PropagationEdge& edge : outcome.evidence.propagation) {
-      if (domain_set.find(edge.to) == domain_set.end()) {
+    // The edge list is cut at the explanation bound; the induced list is complete.
+    for (const auto& induced : result.induced) {
+      if (domain_set.find(induced.first) == domain_set.end()) {
         continue;
       }
-      if (edge.induced > resource_up[edge.to]) {
-        resource_up[edge.to] = edge.induced;
+      if (induced.second > resource_up[induced.first]) {
+        resource_up[induced.first] = induced.second;
       }
-      if (edge.induced > resource_down[edge.to]) {
-        resource_down[edge.to] = edge.induced;
+      if (induced.second > resource_down[induced.first]) {
+        resource_down[induced.first] = induced.second;
       }
-      assessments[edge.to].raw_severity = resource_up[edge.to];
+      assessments[induced.first].raw_severity = resource_up[induced.first];
     }
     for (PropagationEdge& edge : outcome.evidence.propagation) {
       if (domain_set.find(edge.to) == domain_set.end()) {
@@ -611,13 +635,13 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
     if (assessment.contradictory) {
       any_unresolved_conflict = true;
     }
+    if (assessment.coverage != ResourceCoverage::Full) {
+      any_partial = true;
+    }
     if (assessment.coverage == ResourceCoverage::None) {
       continue;
     }
     any_evidence = true;
-    if (assessment.coverage != ResourceCoverage::Full) {
-      any_partial = true;
-    }
     if (resource_up[resource] > domain_up) {
       domain_up = resource_up[resource];
     }
@@ -676,7 +700,15 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
 
   const HysteresisStep step =
       HysteresisEngine::step(updated, proposal, policy.hysteresis, policy.recovery, request.now);
-  updated.last_evaluated_tick = request.now;
+  // A refused tick leaves no trace: recording it would let the next evaluation
+  // pass at the same regressed tick.
+  const bool regressed = step.reason == "tick-regression";
+  if (!regressed) {
+    updated.last_evaluated_tick = request.now;
+    if (newest_snapshot.valid()) {
+      updated.last_evidence = newest_snapshot;
+    }
+  }
 
   outcome.updated = updated;
   outcome.state = updated.state;
@@ -700,6 +732,8 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
     outcome.reason_code = "severity-escalated";
   } else if (reason == "downgraded") {
     outcome.reason_code = "severity-downgraded";
+  } else if (reason == "established") {
+    outcome.reason_code = "severity-established";
   } else if (reason == "recovery-started") {
     outcome.reason_code = "recovery-started";
   } else if (reason == "recovery-complete") {
@@ -733,6 +767,9 @@ Result<EvaluationOutcome> CongestionEvaluator::evaluate(const EvaluationRequest&
   identity.update_u8(static_cast<std::uint8_t>(updated.state));
   identity.update_u64(prior.evaluation_count);
   outcome.id = EvaluationId::from_value(identity.finish().value);
+  if (!regressed) {
+    outcome.updated.last_evaluation = outcome.id;
+  }
 
   return outcome;
 }
@@ -747,6 +784,10 @@ bool evidence_within_freshness(const EvidenceVector& vector, const CongestionPol
   const TickAge age = tick_age(now, vector.newest_observed_tick);
   if (age.from_future) {
     return age.age <= policy.freshness.max_future_skew_ticks;
+  }
+  if (vector.fresh_until_tick != kNoTick) {
+    // The bound the evaluator applied, per reading and with the rule overrides.
+    return now <= vector.fresh_until_tick;
   }
   return age.age <= policy.freshness.default_max_age_ticks;
 }
@@ -795,17 +836,21 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
 
   const bool authoritative = outcome.authoritative && is_authoritative(outcome.state);
   const auto effective_severity = severity_of(outcome.state);
+  const bool fresh = evidence_within_freshness(outcome.evidence, policy, context.now);
+  // An evaluation justifies intent only under the epoch, authority generation,
+  // policy and topology it was made with.
+  const bool same_epoch =
+      outcome.updated.epoch == context.epoch && context.authority.epoch == context.epoch;
+  const bool same_generation =
+      outcome.updated.authority_generation == context.authority.generation &&
+      outcome.policy_fingerprint == policy.fingerprint && context.authority.policy == policy.id &&
+      context.authority.policy_fingerprint == policy.fingerprint &&
+      (context.topology == nullptr ||
+       outcome.topology_generation == context.topology->snapshot().generation);
+  const std::size_t max_suppressed = policy.limits.max_interventions_per_plan * 4u;
+  std::size_t unlisted = 0;
 
   for (const InterventionRule& rule : policy.interventions) {
-    if (plan.authorized.size() >= policy.limits.max_interventions_per_plan) {
-      SuppressedIntervention suppressed;
-      suppressed.kind = rule.kind;
-      suppressed.domain = outcome.domain;
-      suppressed.reason = SuppressionReason::LimitExceeded;
-      suppressed.detail = "intervention plan reached its configured bound";
-      plan.suppressed.push_back(suppressed);
-      continue;
-    }
 
     if (rule.target_domain.valid() && !(rule.target_domain == outcome.domain)) {
       continue;
@@ -822,10 +867,17 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
         }
         targets.push_back(member);
       }
-    } else {
+    } else if (!rule.target_class.valid()) {
+      // Without a topology the serving class of a resource is not known, so a rule
+      // restricted to a class has no target.
       for (const ResourceAssessment& assessment : outcome.evidence.resources) {
         targets.push_back(assessment.resource);
       }
+      for (const auto& covered : outcome.covered) {
+        targets.push_back(covered.first);
+      }
+      std::sort(targets.begin(), targets.end());
+      targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     }
     if (targets.empty()) {
       SuppressedIntervention suppressed;
@@ -838,9 +890,10 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
     }
 
     for (const ResourceId target : targets) {
-      const auto push_suppressed = [&plan, &policy, &rule, &outcome, &target](SuppressionReason reason,
-                                                                              std::string detail) {
-        if (plan.suppressed.size() >= policy.limits.max_interventions_per_plan * 4u) {
+      const auto push_suppressed = [&plan, &rule, &outcome, &target, &unlisted, max_suppressed](
+                                       SuppressionReason reason, std::string detail) {
+        if (plan.suppressed.size() >= max_suppressed) {
+          ++unlisted;
           return;
         }
         SuppressedIntervention suppressed;
@@ -853,7 +906,7 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
         plan.suppressed.push_back(std::move(suppressed));
       };
 
-      if (rule.require_authoritative_state && !authoritative) {
+      if (!authoritative) {
         push_suppressed(SuppressionReason::NonAuthoritativeState,
                         "domain state is not authoritative at this evaluation");
         continue;
@@ -861,20 +914,25 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
       if (!effective_severity.has_value() || *effective_severity < rule.at_least) {
         continue;
       }
-      if (rule.require_fresh_evidence && !evidence_within_freshness(outcome.evidence, policy, context.now)) {
+      if (!same_epoch) {
+        push_suppressed(SuppressionReason::EpochFenced, "the evaluation belongs to another epoch");
+        continue;
+      }
+      if (!same_generation) {
+        push_suppressed(SuppressionReason::GenerationInvalidated,
+                        "authority, policy or topology changed after the evaluation");
+        continue;
+      }
+      if (!fresh) {
         push_suppressed(SuppressionReason::StaleEvidence,
                         "no fresh accepted evidence supports this intervention");
         continue;
       }
 
-      bool target_covered = false;
-      for (const ResourceAssessment& assessment : outcome.evidence.resources) {
-        if (assessment.resource == target && assessment.coverage != ResourceCoverage::None) {
-          target_covered = true;
-          break;
-        }
-      }
-      if (!target_covered && context.topology != nullptr) {
+      const auto covered = std::lower_bound(
+          outcome.covered.begin(), outcome.covered.end(), target,
+          [](const auto& entry, ResourceId probe) noexcept { return entry.first < probe; });
+      if (covered == outcome.covered.end() || !(covered->first == target)) {
         push_suppressed(SuppressionReason::MissingEvidence,
                         "target resource produced no usable evidence in this evaluation");
         continue;
@@ -908,6 +966,11 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
         continue;
       }
 
+      if (plan.authorized.size() >= policy.limits.max_interventions_per_plan) {
+        push_suppressed(SuppressionReason::LimitExceeded, "intervention plan reached its configured bound");
+        continue;
+      }
+
       std::uint64_t parameter = rule.parameter_default;
       bool clamped = false;
       if (parameter < rule.parameter_min) {
@@ -926,9 +989,7 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
       intent.traffic_class = rule.target_class;
       intent.basis_severity = *effective_severity;
       intent.basis_state = outcome.state;
-      intent.evidence = outcome.evidence.resources.empty()
-                            ? EvidenceSnapshotId{}
-                            : outcome.evidence.resources.front().newest_snapshot;
+      intent.evidence = covered->second;
       if (!intent.evidence.valid()) {
         // Bind to a deterministic snapshot derived from the evaluation itself so
         // that the intent always names the evidence it depended on.
@@ -955,6 +1016,13 @@ Result<InterventionPlan> InterventionPlanner::plan(const EvaluationOutcome& outc
       intent.id = compute_intervention_id(intent);
       plan.authorized.push_back(std::move(intent));
     }
+  }
+  if (unlisted > 0) {
+    SuppressedIntervention suppressed;
+    suppressed.domain = outcome.domain;
+    suppressed.reason = SuppressionReason::LimitExceeded;
+    suppressed.detail = std::to_string(unlisted) + " further suppressed interventions are not listed";
+    plan.suppressed.push_back(std::move(suppressed));
   }
 
   return plan;

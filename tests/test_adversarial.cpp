@@ -593,14 +593,12 @@ NCF_TEST(adversarial_intervention_parameters_stay_inside_their_envelope) {
     EvaluationHarness harness;
     const std::vector<ResourceId> resources = build_chain(harness, 2, true);
     std::vector<EvidenceSample> samples;
-    std::uint64_t sequence = 1;
     const std::uint64_t utilization = 900000 + rng.below(600000);
     for (const ResourceId resource : resources) {
       samples.push_back(make_sample(resource, PublisherId::from_value(1), harness.clock().now(),
                                     {{MetricKind::UtilizationPpm, utilization},
                                      {MetricKind::QueueOccupancyPpm, utilization},
                                      {MetricKind::LossRatePpm, utilization / 3}}));
-      ++sequence;
     }
     const Result<EvaluationOutcome> outcome = harness.step(kDomain, samples);
     NCF_REQUIRE(outcome.ok());

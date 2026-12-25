@@ -5,6 +5,7 @@
 #include "ncf/model/explanation.hpp"
 
 #include <string>
+#include <string_view>
 
 namespace ncf {
 
@@ -23,8 +24,10 @@ std::string Explanation::render(std::size_t max_bytes) const {
   out.reserve(4096);
   std::size_t truncated = 0;
 
-  const auto put = [&out, max_bytes](const std::string& line) -> bool {
+  bool cut = false;
+  const auto put = [&out, &cut, max_bytes](const std::string& line) -> bool {
     if (out.size() + line.size() + 1 > max_bytes) {
+      cut = true;
       return false;
     }
     out.append(line);
@@ -37,7 +40,9 @@ std::string Explanation::render(std::size_t max_bytes) const {
   put("state=" + std::string(to_string(state)) + " previous=" + std::string(to_string(previous_state)) +
       " transitioned=" + (transitioned ? "yes" : "no") + " authoritative=" + (authoritative ? "yes" : "no") +
       " requires_revalidation=" + (requires_revalidation ? "yes" : "no"));
-  put("severity=" + std::string(to_string(severity)));
+  // A refusal to decide has no severity: "clear" would read as health.
+  const std::string severity_text(is_indeterminate(state) ? std::string_view("none") : to_string(severity));
+  put("severity=" + severity_text);
   put("evaluation=" + to_string(evaluation) + " epoch=" + to_string(epoch) + " tick=" + number(evaluated_tick));
   put("authority_generation=" + to_string(authority_generation) + " authority=" + authority.describe());
   put("policy=" + to_string(policy) + " fingerprint=" + policy_fingerprint.to_hex());
@@ -52,6 +57,9 @@ std::string Explanation::render(std::size_t max_bytes) const {
   }
   put("evidence seen=" + number(samples_seen) + " accepted=" + number(samples_accepted) +
       " rejected=" + number(samples_rejected) + " duplicate=" + number(samples_duplicate));
+  if (cut && truncated == 0) {
+    ++truncated;
+  }
 
   if (!put("scope begin")) {
     ++truncated;
@@ -150,6 +158,10 @@ std::string Explanation::render(std::size_t max_bytes) const {
     line.append(to_string(conflict.high_publisher));
     line.append(" resolved=");
     line.append(conflict.resolved ? "yes" : "no");
+    if (conflict.selected_publisher.valid()) {
+      line.append(" selected_publisher=");
+      line.append(to_string(conflict.selected_publisher));
+    }
     if (!put(line)) {
       ++truncated;
       break;
@@ -238,7 +250,7 @@ std::string Explanation::summary() const {
   out.append(" state=");
   out.append(to_string(state));
   out.append(" severity=");
-  out.append(to_string(severity));
+  out.append(is_indeterminate(state) ? std::string_view("none") : to_string(severity));
   out.append(" authoritative=");
   out.append(authoritative ? "yes" : "no");
   out.append(" reason=");

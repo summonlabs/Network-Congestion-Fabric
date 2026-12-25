@@ -148,32 +148,37 @@ Result<SnapshotContents> read_snapshot(const std::filesystem::path& path, const 
   }
   const std::vector<std::byte>& data = bytes.value();
   if (data.size() < kSnapshotHeaderSize + kSnapshotFooterSize) {
-    return Status(ErrCode::Truncated, "snapshot container is shorter than its framing", path.string());
+    return Status(ErrCode::Truncated, "snapshot container is shorter than its framing", internal::path_text(path));
   }
   const SnapshotHeader header =
       decode_snapshot_header(std::span<const std::byte, kSnapshotHeaderSize>(data.data(), kSnapshotHeaderSize));
   if (header.magic != kSnapshotMagic) {
-    return Status(ErrCode::IntegrityFailure, "snapshot header failed its integrity check", path.string());
+    return Status(ErrCode::IntegrityFailure, "snapshot header failed its integrity check", internal::path_text(path));
   }
   if (header.format != kFormatVersion) {
-    return Status(ErrCode::Unsupported, "snapshot format version is not supported", path.string());
+    return Status(ErrCode::Unsupported, "snapshot format version is not supported", internal::path_text(path));
   }
   const SnapshotFooter footer = decode_snapshot_footer(std::span<const std::byte, kSnapshotFooterSize>(
       data.data() + data.size() - kSnapshotFooterSize, kSnapshotFooterSize));
   if (footer.magic != kSnapshotFooterMagic) {
-    return Status(ErrCode::Truncated, "snapshot has no valid footer and was never completed", path.string());
+    return Status(ErrCode::Truncated, "snapshot has no valid footer and was never completed", internal::path_text(path));
   }
   if (footer.record_count != header.record_count || footer.payload_bytes != header.payload_bytes ||
       footer.payload_crc != header.payload_crc) {
-    return Status(ErrCode::IntegrityFailure, "snapshot header and footer disagree", path.string());
+    return Status(ErrCode::IntegrityFailure, "snapshot header and footer disagree", internal::path_text(path));
   }
   if (header.record_count > options.max_records) {
-    return Status(ErrCode::Oversized, "snapshot declares more records than permitted", path.string());
+    return Status(ErrCode::Oversized, "snapshot declares more records than permitted", internal::path_text(path));
   }
 
   SnapshotContents contents;
   contents.header = header;
   contents.complete = true;
+  if (header.record_count >
+      (data.size() - kSnapshotHeaderSize - kSnapshotFooterSize) / kRecordHeaderSize) {
+    return Status(ErrCode::Truncated, "snapshot declares more records than it can hold",
+                  internal::path_text(path));
+  }
   contents.records.reserve(static_cast<std::size_t>(header.record_count));
 
   const std::size_t body_end = data.size() - kSnapshotFooterSize;
@@ -182,26 +187,26 @@ Result<SnapshotContents> read_snapshot(const std::filesystem::path& path, const 
   std::uint32_t rolling_crc = 0;
   for (std::uint64_t index = 0; index < header.record_count; ++index) {
     if (body_end - offset < kRecordHeaderSize) {
-      return Status(ErrCode::Truncated, "snapshot ended inside a record header", path.string());
+      return Status(ErrCode::Truncated, "snapshot ended inside a record header", internal::path_text(path));
     }
     const RecordHeader record_header = decode_header(
         std::span<const std::byte, kRecordHeaderSize>(data.data() + offset, kRecordHeaderSize));
     if (record_header.magic != kRecordMagic) {
       return Status(ErrCode::IntegrityFailure, "snapshot record header failed its integrity check",
-                    path.string());
+                    internal::path_text(path));
     }
     if (record_header.format != kFormatVersion) {
-      return Status(ErrCode::Unsupported, "snapshot record format version is not supported", path.string());
+      return Status(ErrCode::Unsupported, "snapshot record format version is not supported", internal::path_text(path));
     }
     const std::size_t total = kRecordHeaderSize + record_header.payload_len;
     if (body_end - offset < total) {
-      return Status(ErrCode::Truncated, "snapshot ended inside a record payload", path.string());
+      return Status(ErrCode::Truncated, "snapshot ended inside a record payload", internal::path_text(path));
     }
     const std::span<const std::byte> payload(data.data() + offset + kRecordHeaderSize,
                                              record_header.payload_len);
     if (crc32c(payload) != record_header.payload_crc) {
       return Status(ErrCode::IntegrityFailure, "snapshot record payload failed its integrity check",
-                    path.string());
+                    internal::path_text(path));
     }
     JournalRecord record;
     record.header = record_header;
@@ -213,10 +218,10 @@ Result<SnapshotContents> read_snapshot(const std::filesystem::path& path, const 
   }
   if (offset != body_end) {
     return Status(ErrCode::Malformed, "snapshot contains bytes beyond its declared record count",
-                  path.string());
+                  internal::path_text(path));
   }
   if (payload_bytes != header.payload_bytes || rolling_crc != header.payload_crc) {
-    return Status(ErrCode::IntegrityFailure, "snapshot payload accounting does not match", path.string());
+    return Status(ErrCode::IntegrityFailure, "snapshot payload accounting does not match", internal::path_text(path));
   }
   return contents;
 }
@@ -308,7 +313,7 @@ VoidResult atomic_replace(const std::filesystem::path& source, const std::filesy
                             code == ERROR_LOCK_VIOLATION) &&
                            !directory;
     if (!transient || attempt >= 100) {
-      return Status(ErrCode::IoError, "atomic replace failed", destination.string());
+      return Status(ErrCode::IoError, "atomic replace failed", internal::path_text(destination));
     }
     Sleep(20);
   }
@@ -318,7 +323,7 @@ VoidResult atomic_replace(const std::filesystem::path& source, const std::filesy
   if (error) {
     return Status(ErrCode::IoError, "atomic replace failed", error.message());
   }
-  return VoidResult{};
+  return internal::sync_directory(destination.parent_path());
 #endif
 }
 

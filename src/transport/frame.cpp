@@ -56,6 +56,10 @@ bool is_valid_frame_type(FrameType type) noexcept {
 
 namespace {
 
+/// Every flag bit the protocol defines and permits. Anything else is reserved.
+constexpr std::uint16_t kPermittedFlags =
+    static_cast<std::uint16_t>(kFrameFlagReply) | static_cast<std::uint16_t>(kFrameFlagFinal);
+
 void put_u16(std::byte* out, std::uint16_t value) noexcept {
   out[0] = static_cast<std::byte>(value & 0xFFu);
   out[1] = static_cast<std::byte>((value >> 8) & 0xFFu);
@@ -158,8 +162,7 @@ VoidResult FrameCodec::encode(const Frame& frame, std::vector<std::byte>& out) {
   if (frame.payload.size() > limits::kMaxFramePayload) {
     return Status(ErrCode::Oversized, "frame payload exceeds the permitted size");
   }
-  if ((frame.header.flags & static_cast<std::uint16_t>(kFrameFlagCompressed)) != 0u ||
-      (frame.header.flags & static_cast<std::uint16_t>(kFrameFlagExtended)) != 0u) {
+  if ((frame.header.flags & ~kPermittedFlags) != 0) {
     return Status(ErrCode::Unsupported, "frame sets a reserved flag bit");
   }
   FrameHeader header = frame.header;
@@ -168,6 +171,7 @@ VoidResult FrameCodec::encode(const Frame& frame, std::vector<std::byte>& out) {
   header.type = static_cast<std::uint16_t>(type);
   header.payload_len = static_cast<std::uint32_t>(frame.payload.size());
   header.payload_crc = crc32c(frame.payload);
+  header.reserved = 0;
   header.reserved2 = 0;
   header.reserved3 = 0;
   header.header_crc = header.computed_header_crc();
@@ -192,9 +196,11 @@ Result<Frame> FrameCodec::decode(std::span<const std::byte> bytes) {
   if (!is_valid_frame_type(static_cast<FrameType>(header.type))) {
     return Status(ErrCode::Malformed, "frame type is not part of the protocol");
   }
-  if ((header.flags & static_cast<std::uint16_t>(kFrameFlagCompressed)) != 0u ||
-      (header.flags & static_cast<std::uint16_t>(kFrameFlagExtended)) != 0u) {
+  if ((header.flags & ~kPermittedFlags) != 0) {
     return Status(ErrCode::Unsupported, "frame sets a reserved flag bit");
+  }
+  if (header.reserved != 0 || header.reserved2 != 0 || header.reserved3 != 0) {
+    return Status(ErrCode::Unsupported, "frame sets a reserved header field");
   }
   if (header.payload_len > limits::kMaxFramePayload) {
     return Status(ErrCode::Oversized, "frame declares a payload beyond the permitted size");
@@ -216,8 +222,10 @@ VoidResult FrameDecoder::push(std::span<const std::byte> bytes) {
   if (failed_) {
     return Status(ErrCode::Malformed, "frame decoder already failed on this stream");
   }
-  if (consumed_ > 0 && consumed_ == buffer_.size()) {
-    buffer_.clear();
+  if (consumed_ > 0) {
+    // Only bytes that still wait for their frame count against the bound. A
+    // steady stream seldom ends a read exactly at a frame boundary.
+    buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(consumed_));
     consumed_ = 0;
   }
   if (buffer_.size() + bytes.size() > options_.max_buffered) {
@@ -281,7 +289,7 @@ SequenceWindow::Verdict SequenceWindow::observe(std::uint64_t sequence) noexcept
     return Verdict::Accept;
   }
   if (sequence <= highest_) {
-    if (sequence + window_ < highest_) {
+    if (highest_ - sequence > window_) {
       return Verdict::Regressed;
     }
     const bool seen = std::find(recent_.begin(), recent_.end(), sequence) != recent_.end();
@@ -311,6 +319,29 @@ std::uint64_t make_nonce(std::uint64_t a, std::uint64_t b) noexcept {
 // Control payload codecs
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// A payload is exactly its fields: a missing byte and a surplus byte are both
+/// a sender this protocol does not understand.
+[[nodiscard]] Status complete(const ByteReader& reader) {
+  if (!reader.ok()) {
+    return reader.status();
+  }
+  if (!reader.exhausted()) {
+    return Status(ErrCode::Malformed, "payload carries bytes after its last field");
+  }
+  return Status{};
+}
+
+/// Encoded size of an evidence sample without its metrics.
+constexpr std::size_t kSampleBytes = 76;
+constexpr std::uint32_t kEvidenceFlagBits = static_cast<std::uint32_t>(kEvidenceFlagResync) |
+                                            static_cast<std::uint32_t>(kEvidenceFlagHeartbeat) |
+                                            static_cast<std::uint32_t>(kEvidenceFlagPartial) |
+                                            static_cast<std::uint32_t>(kEvidenceFlagDegraded);
+
+}  // namespace
+
 Result<std::vector<std::byte>> encode_hello(const HelloMessage& message) {
   ByteWriter writer;
   writer.u64(message.publisher.value());
@@ -334,8 +365,8 @@ Result<HelloMessage> decode_hello(std::span<const std::byte> payload) {
   message.start_sequence = reader.u64();
   message.requested = AuthoritySet(reader.u32());
   message.agent = reader.text(128);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
   }
   if (!message.publisher.valid() || !message.boot.valid()) {
     return Status(ErrCode::Malformed, "hello frame is missing publisher identity");
@@ -369,10 +400,14 @@ Result<HelloAckMessage> decode_hello_ack(std::span<const std::byte> payload) {
   message.coordinator_boot = BootId::from_value(reader.u64());
   message.granted = AuthoritySet(reader.u32());
   message.coordinator_tick = reader.u64();
-  message.accepted = reader.boolean();
+  const std::uint8_t accepted = reader.u8();
+  message.accepted = accepted == 1;
   message.reason = reader.text(256);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
+  }
+  if (accepted > 1 || (message.granted.bits() & ~kAuthorityAllBits) != 0u) {
+    return Status(ErrCode::Malformed, "hello acknowledgement carries an undefined value");
   }
   return message;
 }
@@ -418,6 +453,9 @@ Result<EvidenceBatch> decode_evidence(std::span<const std::byte> payload) {
   if (count > limits::kMaxEvidencePerBatch) {
     return Status(ErrCode::Oversized, "evidence frame declares more samples than permitted");
   }
+  if (count > reader.remaining() / kSampleBytes) {
+    return Status(ErrCode::Truncated, "evidence frame declares more samples than it carries");
+  }
   batch.samples.reserve(static_cast<std::size_t>(count));
   for (std::uint64_t index = 0; index < count && reader.ok(); ++index) {
     EvidenceSample sample;
@@ -436,8 +474,12 @@ Result<EvidenceBatch> decode_evidence(std::span<const std::byte> payload) {
     }
     sample.metrics.reserve(static_cast<std::size_t>(metric_count));
     for (std::uint64_t metric = 0; metric < metric_count && reader.ok(); ++metric) {
-      const auto kind = static_cast<MetricKind>(reader.u16());
+      const std::uint16_t code = reader.u16();
+      const auto kind = static_cast<MetricKind>(code);
       const std::uint64_t value = reader.u64();
+      if (code >= static_cast<std::uint16_t>(MetricKind::Count)) {
+        return Status(ErrCode::Malformed, "evidence sample carries an undefined metric");
+      }
       const VoidResult inserted = sample.metrics.set(kind, value);
       if (!inserted.ok()) {
         return inserted.status();
@@ -449,12 +491,16 @@ Result<EvidenceBatch> decode_evidence(std::span<const std::byte> payload) {
     if (!sample.resource.valid()) {
       return Status(ErrCode::Malformed, "evidence sample has no resource identity");
     }
+    if ((sample.flags & ~kEvidenceFlagBits) != 0u) {
+      return Status(ErrCode::Malformed, "evidence sample sets an undefined flag");
+    }
     sample.received_tick = 0;
+    sample.provenance = batch.provenance;
     sample.snapshot = compute_snapshot_id(sample);
     batch.samples.push_back(std::move(sample));
   }
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
   }
   batch.id = compute_batch_id(batch);
   return batch;
@@ -481,8 +527,8 @@ Result<EvidenceAckMessage> decode_evidence_ack(std::span<const std::byte> payloa
   message.rejected = reader.u64();
   message.duplicate = reader.u64();
   message.fenced = reader.u64();
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
   }
   return message;
 }
@@ -500,10 +546,14 @@ Result<std::vector<std::byte>> encode_error(const ErrorMessage& message) {
 Result<ErrorMessage> decode_error(std::span<const std::byte> payload) {
   ByteReader reader(payload);
   ErrorMessage message;
-  message.code = static_cast<ErrCode>(reader.u16());
+  const std::uint16_t code = reader.u16();
+  message.code = static_cast<ErrCode>(code);
   message.message = reader.text(512);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
+  }
+  if (code > static_cast<std::uint16_t>(ErrCode::PolicyRejected)) {
+    return Status(ErrCode::Malformed, "error notice carries an undefined code");
   }
   return message;
 }
@@ -525,8 +575,11 @@ Result<FenceMessage> decode_fence_notice(std::span<const std::byte> payload) {
   message.epoch = EpochId::from_value(reader.u64());
   message.reason = static_cast<FenceReason>(reader.u8());
   message.detail = reader.text(512);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
+  }
+  if (static_cast<std::uint8_t>(message.reason) >= static_cast<std::uint8_t>(FenceReason::Count)) {
+    return Status(ErrCode::Malformed, "fence notice carries an undefined reason");
   }
   return message;
 }
@@ -548,8 +601,8 @@ Result<PolicyMessage> decode_policy_notice(std::span<const std::byte> payload) {
   message.policy = PolicyId::from_value(reader.u64());
   message.version = reader.u32();
   message.fingerprint = Hash64{reader.u64()};
-  if (!reader.ok()) {
-    return reader.status();
+  if (const Status whole = complete(reader); !whole.ok()) {
+    return whole;
   }
   return message;
 }

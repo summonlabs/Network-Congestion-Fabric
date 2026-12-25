@@ -227,7 +227,7 @@ NCF_TEST(multiprocess_real_publishers_drive_real_evaluations) {
   NCF_REQUIRE(first.ok());
   Result<ChildProcess> second = start_publisher(endpoint, 2, 33, "1,2,3",
                                                 "--samples 25 --interval-ms 10 --utilization-ppm 985000 "
-                                                "--queue-ppm 895000 --loss-ppm 295000 --latency-us 59000");
+                                                "--queue-ppm 895000 --loss-ppm 298000 --latency-us 59500");
   NCF_REQUIRE(second.ok());
 
   const Result<int> first_code = drain(first.value());

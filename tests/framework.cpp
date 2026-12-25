@@ -37,10 +37,10 @@ void check(bool condition, const char* expression, const char* file, int line) {
   record_failure(stream.str());
 }
 
-void run_all(const std::string& filter, int& failures, int& executed, std::ostream& out) {
+void run_all(const std::string& filter, int& failures, int& executed, std::ostream& out, bool exact) {
   std::vector<std::string> local_failures;
   for (const TestCase& test : registry()) {
-    if (!filter.empty() && test.name.find(filter) == std::string::npos) {
+    if (!filter.empty() && (exact ? test.name != filter : test.name.find(filter) == std::string::npos)) {
       continue;
     }
     ++executed;

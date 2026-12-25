@@ -4,17 +4,26 @@
 
 #include "ncf/ipc/process.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -35,16 +44,81 @@ std::wstring widen(const std::string& text) {
 }
 
 [[nodiscard]] std::string quote_argument(const std::string& argument) {
+  // The receiving program halves backslashes in front of a quote and takes all
+  // others literally, so exactly those before a quote are doubled here: before
+  // one inside the argument and before the closing one.
   std::string out = "\"";
+  std::size_t backslashes = 0;
   for (const char c : argument) {
-    if (c == '"') {
-      out.append("\\\"");
-    } else {
-      out.push_back(c);
+    if (c == '\\') {
+      ++backslashes;
+      continue;
     }
+    out.append(c == '"' ? backslashes * 2 + 1 : backslashes, '\\');
+    backslashes = 0;
+    out.push_back(c);
   }
+  out.append(backslashes * 2, '\\');
   out.push_back('"');
   return out;
+}
+
+/// Read the output of a child until it ends. Once \c stop is set, only what the
+/// pipe already holds is still taken, so that a child that never stops writing,
+/// or another process that holds the pipe open, cannot keep the reader.
+void read_output(HANDLE pipe, const std::atomic<bool>& stop, std::atomic<bool>& ended, std::mutex& mutex,
+                 std::string& text, std::uint64_t& dropped, std::size_t max_capture) {
+  std::vector<char> buffer(16384);
+  bool stopping = false;
+  DWORD left = 0;
+  for (;;) {
+    if (!stopping && stop.load(std::memory_order_acquire)) {
+      stopping = true;
+      if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &left, nullptr)) {
+        break;
+      }
+    }
+    const DWORD room_now = static_cast<DWORD>(buffer.size());
+    const DWORD request = stopping && left < room_now ? left : room_now;
+    if (request == 0) {
+      break;
+    }
+    DWORD read = 0;
+    if (!ReadFile(pipe, buffer.data(), request, &read, nullptr)) {
+      if (GetLastError() == ERROR_OPERATION_ABORTED && !stopping) {
+        continue;
+      }
+      break;
+    }
+    if (read == 0) {
+      break;
+    }
+    if (stopping) {
+      left -= read;
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    const std::size_t room = text.size() < max_capture ? max_capture - text.size() : 0;
+    const std::size_t keep = read < room ? read : room;
+    text.append(buffer.data(), keep);
+    dropped += read - keep;
+  }
+  ended.store(true, std::memory_order_release);
+}
+
+/// End one capture thread. The cancellation is repeated because it only reaches
+/// a read that has already begun.
+void end_reader(std::thread& reader, HANDLE& pipe, const std::atomic<bool>& ended) {
+  if (reader.joinable()) {
+    while (!ended.load(std::memory_order_acquire)) {
+      CancelIoEx(pipe, nullptr);
+      Sleep(1);
+    }
+    reader.join();
+  }
+  if (pipe != nullptr) {
+    CloseHandle(pipe);
+    pipe = nullptr;
+  }
 }
 
 }  // namespace
@@ -66,6 +140,9 @@ struct ChildProcess::Impl {
   std::size_t max_capture{4u << 20};
   bool capture_stdout{false};
   bool capture_stderr{false};
+  std::atomic<bool> stop_readers{false};
+  std::atomic<bool> stdout_ended{false};
+  std::atomic<bool> stderr_ended{false};
   bool reaped{false};
   int exit_code{0};
 };
@@ -93,8 +170,7 @@ ChildProcess::~ChildProcess() {
     return;
   }
   if (impl_->process != nullptr) {
-    DWORD code = 0;
-    if (GetExitCodeProcess(impl_->process, &code) && code == STILL_ACTIVE) {
+    if (running()) {
       TerminateProcess(impl_->process, 0xDEADu);
     }
     WaitForSingleObject(impl_->process, INFINITE);
@@ -153,19 +229,47 @@ Result<ChildProcess> ChildProcess::spawn(const ProcessOptions& options) {
   std::vector<wchar_t> mutable_command(wide_command.begin(), wide_command.end());
   mutable_command.push_back(L'\0');
 
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
+  STARTUPINFOEXW extended{};
+  STARTUPINFOW& startup = extended.StartupInfo;
+  startup.cb = sizeof(extended);
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
   startup.hStdOutput = options.capture_stdout ? stdout_write : GetStdHandle(STD_OUTPUT_HANDLE);
   startup.hStdError = options.capture_stderr ? stderr_write : GetStdHandle(STD_ERROR_HANDLE);
 
+  // The child receives its three standard handles and nothing else. Any other
+  // inheritable handle of this process, such as an open file or the output pipe
+  // of a child being started on another thread, would stay open in the child.
+  std::vector<HANDLE> inherited;
+  for (HANDLE handle : {startup.hStdInput, startup.hStdOutput, startup.hStdError}) {
+    DWORD flags = 0;
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE && GetHandleInformation(handle, &flags) &&
+        (flags & HANDLE_FLAG_INHERIT) != 0u &&
+        std::find(inherited.begin(), inherited.end(), handle) == inherited.end()) {
+      inherited.push_back(handle);
+    }
+  }
+  SIZE_T attribute_bytes = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+  std::vector<std::max_align_t> attribute_storage(attribute_bytes / sizeof(std::max_align_t) + 1);
+  const auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_storage.data());
+  const bool listed = InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes) != 0;
+  const bool limited =
+      listed && (inherited.empty() ||
+                 UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                           inherited.size() * sizeof(HANDLE), nullptr, nullptr) != 0);
+  extended.lpAttributeList = attributes;
+
   PROCESS_INFORMATION info{};
   const std::wstring working_directory = widen(options.working_directory);
-  const BOOL created = CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
-                                      CREATE_NO_WINDOW, nullptr,
-                                      working_directory.empty() ? nullptr : working_directory.c_str(),
-                                      &startup, &info);
+  const BOOL created =
+      limited && CreateProcessW(nullptr, mutable_command.data(), nullptr, nullptr,
+                                inherited.empty() ? FALSE : TRUE,
+                                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                working_directory.empty() ? nullptr : working_directory.c_str(), &startup, &info);
+  if (listed) {
+    DeleteProcThreadAttributeList(attributes);
+  }
   if (stdout_write != nullptr) {
     CloseHandle(stdout_write);
   }
@@ -190,48 +294,17 @@ Result<ChildProcess> ChildProcess::spawn(const ProcessOptions& options) {
   ChildProcess child;
   child.impl_ = std::move(impl);
 
-  if (options.capture_stdout && child.impl_->stdout_read != nullptr) {
-    HANDLE handle = child.impl_->stdout_read;
-    Impl* raw = child.impl_.get();
-    raw->stdout_reader = std::thread([raw, handle]() {
-      std::vector<char> buffer(16384);
-      for (;;) {
-        DWORD read = 0;
-        const BOOL ok = ReadFile(handle, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr);
-        if (!ok || read == 0) {
-          break;
-        }
-        std::lock_guard<std::mutex> guard(raw->mutex);
-        const std::size_t room =
-            raw->stdout_text.size() < raw->max_capture ? raw->max_capture - raw->stdout_text.size() : 0;
-        const std::size_t keep = read < room ? read : room;
-        raw->stdout_text.append(buffer.data(), keep);
-        if (keep < read) {
-          raw->dropped_stdout += (read - keep);
-        }
-      }
+  Impl* raw = child.impl_.get();
+  if (raw->stdout_read != nullptr) {
+    raw->stdout_reader = std::thread([raw, pipe = raw->stdout_read]() {
+      read_output(pipe, raw->stop_readers, raw->stdout_ended, raw->mutex, raw->stdout_text, raw->dropped_stdout,
+                  raw->max_capture);
     });
   }
-  if (options.capture_stderr && child.impl_->stderr_read != nullptr) {
-    HANDLE handle = child.impl_->stderr_read;
-    Impl* raw = child.impl_.get();
-    raw->stderr_reader = std::thread([raw, handle]() {
-      std::vector<char> buffer(16384);
-      for (;;) {
-        DWORD read = 0;
-        const BOOL ok = ReadFile(handle, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr);
-        if (!ok || read == 0) {
-          break;
-        }
-        std::lock_guard<std::mutex> guard(raw->mutex);
-        const std::size_t room =
-            raw->stderr_text.size() < raw->max_capture ? raw->max_capture - raw->stderr_text.size() : 0;
-        const std::size_t keep = read < room ? read : room;
-        raw->stderr_text.append(buffer.data(), keep);
-        if (keep < read) {
-          raw->dropped_stderr += (read - keep);
-        }
-      }
+  if (raw->stderr_read != nullptr) {
+    raw->stderr_reader = std::thread([raw, pipe = raw->stderr_read]() {
+      read_output(pipe, raw->stop_readers, raw->stderr_ended, raw->mutex, raw->stderr_text, raw->dropped_stderr,
+                  raw->max_capture);
     });
   }
   return child;
@@ -248,11 +321,9 @@ bool ChildProcess::running() noexcept {
   if (!impl_ || impl_->process == nullptr) {
     return false;
   }
-  DWORD code = 0;
-  if (!GetExitCodeProcess(impl_->process, &code)) {
-    return false;
-  }
-  return code == STILL_ACTIVE;
+  // The exit code cannot tell: a program may well end with the value that means
+  // "still active".
+  return WaitForSingleObject(impl_->process, 0) == WAIT_TIMEOUT;
 }
 
 Result<int> ChildProcess::wait() {
@@ -293,26 +364,9 @@ void ChildProcess::stop_capture() noexcept {
   if (!impl_) {
     return;
   }
-  if (impl_->stdout_read != nullptr) {
-    CancelIoEx(impl_->stdout_read, nullptr);
-  }
-  if (impl_->stderr_read != nullptr) {
-    CancelIoEx(impl_->stderr_read, nullptr);
-  }
-  if (impl_->stdout_reader.joinable()) {
-    impl_->stdout_reader.join();
-  }
-  if (impl_->stderr_reader.joinable()) {
-    impl_->stderr_reader.join();
-  }
-  if (impl_->stdout_read != nullptr) {
-    CloseHandle(impl_->stdout_read);
-    impl_->stdout_read = nullptr;
-  }
-  if (impl_->stderr_read != nullptr) {
-    CloseHandle(impl_->stderr_read);
-    impl_->stderr_read = nullptr;
-  }
+  impl_->stop_readers.store(true, std::memory_order_release);
+  end_reader(impl_->stdout_reader, impl_->stdout_read, impl_->stdout_ended);
+  end_reader(impl_->stderr_reader, impl_->stderr_read, impl_->stderr_ended);
 }
 
 std::string ChildProcess::captured_stdout() const {
@@ -361,9 +415,116 @@ Result<std::string> ChildProcess::current_executable_path() {
   return out;
 }
 
-void sleep_micros(Tick micros) noexcept { Sleep(static_cast<DWORD>((micros + 999ull) / 1000ull)); }
+void sleep_micros(Tick micros) noexcept {
+  Tick millis = micros / 1000ull + (micros % 1000ull != 0 ? 1 : 0);
+  do {
+    // One call takes 32 bits, and the largest value would mean "for ever".
+    const DWORD step = static_cast<DWORD>(millis < 0x7FFFFFFFull ? millis : 0x7FFFFFFFull);
+    Sleep(step);
+    millis -= step;
+  } while (millis != 0);
+}
 
 #else  // POSIX
+
+namespace {
+
+/// A pipe no other child inherits. A copy of the write end in an unrelated child
+/// would keep the output of this one open.
+[[nodiscard]] bool make_pipe(int (&ends)[2]) {
+#if defined(__linux__)
+  return ::pipe2(ends, O_CLOEXEC) == 0;
+#else
+  if (::pipe(ends) != 0) {
+    return false;
+  }
+  (void)::fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+  (void)::fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+  return true;
+#endif
+}
+
+void close_end(int& fd) noexcept {
+  if (fd >= 0) {
+    ::close(fd);
+    fd = -1;
+  }
+}
+
+/// Put \c fd in the place of a standard stream of the child. dup2 clears the
+/// close-on-exec mark, except when both are the same descriptor already.
+[[nodiscard]] bool install_stream(int fd, int target) {
+  if (fd == target) {
+    return ::fcntl(fd, F_SETFD, 0) == 0;
+  }
+  return ::dup2(fd, target) >= 0;
+}
+
+/// Read the output of a child until it ends. Once \c stop is set, only what the
+/// pipe already holds is still taken.
+void read_output(int fd, const std::atomic<bool>& stop, std::mutex& mutex, std::string& text,
+                 std::uint64_t& dropped, std::size_t max_capture) {
+  std::vector<char> buffer(16384);
+  bool stopping = false;
+  std::size_t left = 0;
+  for (;;) {
+    if (!stopping && stop.load(std::memory_order_acquire)) {
+      stopping = true;
+      int available = 0;
+      if (::ioctl(fd, FIONREAD, &available) != 0 || available <= 0) {
+        return;
+      }
+      left = static_cast<std::size_t>(available);
+    }
+    if (stopping && left == 0) {
+      return;
+    }
+    if (!stopping) {
+      pollfd waiting{};
+      waiting.fd = fd;
+      waiting.events = POLLIN;
+      const int ready = ::poll(&waiting, 1, 20);
+      if (ready == 0 || (ready < 0 && errno == EINTR)) {
+        continue;
+      }
+      if (ready < 0) {
+        return;
+      }
+    }
+    const std::size_t request = stopping && left < buffer.size() ? left : buffer.size();
+    const ssize_t count = ::read(fd, buffer.data(), request);
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count <= 0) {
+      return;
+    }
+    const std::size_t read = static_cast<std::size_t>(count);
+    if (stopping) {
+      left -= read;
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    const std::size_t room = text.size() < max_capture ? max_capture - text.size() : 0;
+    const std::size_t keep = read < room ? read : room;
+    text.append(buffer.data(), keep);
+    dropped += read - keep;
+  }
+}
+
+/// Wait for a child to end. False when it cannot be waited for.
+[[nodiscard]] bool reap(int pid, int& exit_code) {
+  int status = 0;
+  pid_t result = 0;
+  do {
+    result = ::waitpid(pid, &status, 0);
+  } while (result < 0 && errno == EINTR);
+  exit_code = result > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return result > 0;
+}
+
+}  // namespace
+
+ChildProcess::ChildProcess() noexcept = default;
 
 struct ChildProcess::Impl {
   int pid{-1};
@@ -377,6 +538,7 @@ struct ChildProcess::Impl {
   std::uint64_t dropped_stdout{0};
   std::uint64_t dropped_stderr{0};
   std::size_t max_capture{4u << 20};
+  std::atomic<bool> stop_readers{false};
   int exit_code{0};
   bool reaped{false};
 };
@@ -388,8 +550,7 @@ ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept {
     stop_capture();
     if (impl_ && impl_->pid > 0 && !impl_->reaped) {
       ::kill(impl_->pid, SIGKILL);
-      int status = 0;
-      ::waitpid(impl_->pid, &status, 0);
+      (void)reap(impl_->pid, impl_->exit_code);
     }
     impl_ = std::move(other.impl_);
   }
@@ -402,8 +563,7 @@ ChildProcess::~ChildProcess() {
   }
   if (impl_->pid > 0 && !impl_->reaped) {
     ::kill(impl_->pid, SIGKILL);
-    int status = 0;
-    ::waitpid(impl_->pid, &status, 0);
+    (void)reap(impl_->pid, impl_->exit_code);
   }
   stop_capture();
 }
@@ -415,96 +575,80 @@ Result<ChildProcess> ChildProcess::spawn(const ProcessOptions& options) {
   auto impl = std::make_unique<Impl>();
   impl->max_capture = options.max_capture_bytes;
 
+
+  // Everything the child needs is prepared before the fork. Between fork and
+  // exec a child of a threaded program may only make plain system calls: another
+  // thread may have held the allocator lock at the moment of the fork.
+  std::vector<char*> argv;
+  argv.reserve(options.arguments.size() + 2);
+  argv.push_back(const_cast<char*>(options.executable.c_str()));
+  for (const std::string& argument : options.arguments) {
+    argv.push_back(const_cast<char*>(argument.c_str()));
+  }
+  argv.push_back(nullptr);
+
   int stdout_pipe[2] = {-1, -1};
   int stderr_pipe[2] = {-1, -1};
-  if (options.capture_stdout && ::pipe(stdout_pipe) != 0) {
-    return Status(ErrCode::IoError, "cannot create the stdout pipe");
-  }
-  if (options.capture_stderr && ::pipe(stderr_pipe) != 0) {
-    return Status(ErrCode::IoError, "cannot create the stderr pipe");
+  // Closed by a successful exec; otherwise the child reports that it never ran.
+  int start_pipe[2] = {-1, -1};
+  const auto close_all = [&stdout_pipe, &stderr_pipe, &start_pipe]() {
+    for (int* ends : {stdout_pipe, stderr_pipe, start_pipe}) {
+      close_end(ends[0]);
+      close_end(ends[1]);
+    }
+  };
+  if ((options.capture_stdout && !make_pipe(stdout_pipe)) || (options.capture_stderr && !make_pipe(stderr_pipe)) ||
+      !make_pipe(start_pipe)) {
+    close_all();
+    return Status(ErrCode::IoError, "cannot create the pipes of the child process");
   }
 
   const pid_t pid = ::fork();
   if (pid < 0) {
+    close_all();
     return Status(ErrCode::IoError, "fork failed");
   }
   if (pid == 0) {
-    if (options.capture_stdout) {
-      ::dup2(stdout_pipe[1], STDOUT_FILENO);
-      ::close(stdout_pipe[0]);
-      ::close(stdout_pipe[1]);
+    if ((!options.capture_stdout || install_stream(stdout_pipe[1], STDOUT_FILENO)) &&
+        (!options.capture_stderr || install_stream(stderr_pipe[1], STDERR_FILENO)) &&
+        (options.working_directory.empty() || ::chdir(options.working_directory.c_str()) == 0)) {
+      ::execv(options.executable.c_str(), argv.data());
     }
-    if (options.capture_stderr) {
-      ::dup2(stderr_pipe[1], STDERR_FILENO);
-      ::close(stderr_pipe[0]);
-      ::close(stderr_pipe[1]);
-    }
-    if (!options.working_directory.empty()) {
-      ::chdir(options.working_directory.c_str());
-    }
-    std::vector<char*> argv;
-    argv.push_back(const_cast<char*>(options.executable.c_str()));
-    for (const std::string& argument : options.arguments) {
-      argv.push_back(const_cast<char*>(argument.c_str()));
-    }
-    argv.push_back(nullptr);
-    ::execv(options.executable.c_str(), argv.data());
-    ::_exit(127);
+    const char failed = 1;
+    const ssize_t reported = ::write(start_pipe[1], &failed, 1);
+    ::_exit(reported == 1 ? 127 : 126);
   }
 
-  if (options.capture_stdout) {
-    ::close(stdout_pipe[1]);
-    impl->stdout_fd = stdout_pipe[0];
+  close_end(stdout_pipe[1]);
+  close_end(stderr_pipe[1]);
+  close_end(start_pipe[1]);
+  char failed = 0;
+  ssize_t reported = 0;
+  do {
+    reported = ::read(start_pipe[0], &failed, 1);
+  } while (reported < 0 && errno == EINTR);
+  if (reported > 0) {
+    int ignored = 0;
+    (void)reap(static_cast<int>(pid), ignored);
+    close_all();
+    return Status(ErrCode::IoError, "cannot start the child process", options.executable);
   }
-  if (options.capture_stderr) {
-    ::close(stderr_pipe[1]);
-    impl->stderr_fd = stderr_pipe[0];
-  }
+  close_end(start_pipe[0]);
+  impl->stdout_fd = stdout_pipe[0];
+  impl->stderr_fd = stderr_pipe[0];
   impl->pid = static_cast<int>(pid);
 
   ChildProcess child;
   child.impl_ = std::move(impl);
-
+  Impl* raw = child.impl_.get();
   if (options.capture_stdout) {
-    Impl* raw = child.impl_.get();
-    const int fd = raw->stdout_fd;
-    raw->stdout_reader = std::thread([raw, fd]() {
-      std::vector<char> buffer(16384);
-      for (;;) {
-        const ssize_t count = ::read(fd, buffer.data(), buffer.size());
-        if (count <= 0) {
-          break;
-        }
-        std::lock_guard<std::mutex> guard(raw->mutex);
-        const std::size_t room =
-            raw->stdout_text.size() < raw->max_capture ? raw->max_capture - raw->stdout_text.size() : 0;
-        const std::size_t keep = static_cast<std::size_t>(count) < room ? static_cast<std::size_t>(count) : room;
-        raw->stdout_text.append(buffer.data(), keep);
-        if (keep < static_cast<std::size_t>(count)) {
-          raw->dropped_stdout += static_cast<std::size_t>(count) - keep;
-        }
-      }
+    raw->stdout_reader = std::thread([raw, fd = raw->stdout_fd]() {
+      read_output(fd, raw->stop_readers, raw->mutex, raw->stdout_text, raw->dropped_stdout, raw->max_capture);
     });
   }
   if (options.capture_stderr) {
-    Impl* raw = child.impl_.get();
-    const int fd = raw->stderr_fd;
-    raw->stderr_reader = std::thread([raw, fd]() {
-      std::vector<char> buffer(16384);
-      for (;;) {
-        const ssize_t count = ::read(fd, buffer.data(), buffer.size());
-        if (count <= 0) {
-          break;
-        }
-        std::lock_guard<std::mutex> guard(raw->mutex);
-        const std::size_t room =
-            raw->stderr_text.size() < raw->max_capture ? raw->max_capture - raw->stderr_text.size() : 0;
-        const std::size_t keep = static_cast<std::size_t>(count) < room ? static_cast<std::size_t>(count) : room;
-        raw->stderr_text.append(buffer.data(), keep);
-        if (keep < static_cast<std::size_t>(count)) {
-          raw->dropped_stderr += static_cast<std::size_t>(count) - keep;
-        }
-      }
+    raw->stderr_reader = std::thread([raw, fd = raw->stderr_fd]() {
+      read_output(fd, raw->stop_readers, raw->mutex, raw->stderr_text, raw->dropped_stderr, raw->max_capture);
     });
   }
   return child;
@@ -520,11 +664,11 @@ bool ChildProcess::running() noexcept {
   }
   int status = 0;
   const pid_t result = ::waitpid(impl_->pid, &status, WNOHANG);
-  if (result == 0) {
+  if (result == 0 || (result < 0 && errno == EINTR)) {
     return true;
   }
   impl_->reaped = true;
-  impl_->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  impl_->exit_code = result > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return false;
 }
 
@@ -533,12 +677,10 @@ Result<int> ChildProcess::wait() {
     return Status(ErrCode::NotReady, "no child process is attached");
   }
   if (!impl_->reaped) {
-    int status = 0;
-    if (::waitpid(impl_->pid, &status, 0) < 0) {
+    if (!reap(impl_->pid, impl_->exit_code)) {
       return Status(ErrCode::IoError, "waitpid failed");
     }
     impl_->reaped = true;
-    impl_->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   }
   stop_capture();
   return impl_->exit_code;
@@ -548,7 +690,11 @@ VoidResult ChildProcess::terminate() {
   if (!impl_ || impl_->pid <= 0) {
     return Status(ErrCode::NotReady, "no child process is attached");
   }
-  ::kill(impl_->pid, SIGKILL);
+  // The number of a child that was waited for may already belong to another
+  // process.
+  if (!impl_->reaped) {
+    ::kill(impl_->pid, SIGKILL);
+  }
   return VoidResult{};
 }
 
@@ -556,6 +702,7 @@ void ChildProcess::stop_capture() noexcept {
   if (!impl_) {
     return;
   }
+  impl_->stop_readers.store(true, std::memory_order_release);
   if (impl_->stdout_reader.joinable()) {
     impl_->stdout_reader.join();
   }
@@ -588,8 +735,20 @@ std::string ChildProcess::captured_stderr() const {
   return impl_->stderr_text;
 }
 
-std::uint64_t ChildProcess::dropped_stdout_bytes() const noexcept { return impl_ ? impl_->dropped_stdout : 0; }
-std::uint64_t ChildProcess::dropped_stderr_bytes() const noexcept { return impl_ ? impl_->dropped_stderr : 0; }
+std::uint64_t ChildProcess::dropped_stdout_bytes() const noexcept {
+  if (!impl_) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->dropped_stdout;
+}
+std::uint64_t ChildProcess::dropped_stderr_bytes() const noexcept {
+  if (!impl_) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->dropped_stderr;
+}
 
 Result<std::string> ChildProcess::current_executable_path() {
   std::vector<char> buffer(4096);
@@ -600,7 +759,13 @@ Result<std::string> ChildProcess::current_executable_path() {
   return std::string(buffer.data(), static_cast<std::size_t>(count));
 }
 
-void sleep_micros(Tick micros) noexcept { ::usleep(static_cast<useconds_t>(micros)); }
+void sleep_micros(Tick micros) noexcept {
+  timespec left{};
+  left.tv_sec = static_cast<time_t>(micros / 1000000ull);
+  left.tv_nsec = static_cast<long>((micros % 1000000ull) * 1000ull);
+  while (::nanosleep(&left, &left) != 0 && errno == EINTR) {
+  }
+}
 
 #endif
 

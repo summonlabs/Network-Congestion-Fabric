@@ -7,6 +7,7 @@
 #include "ncf/core/strong_id.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -15,7 +16,9 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -45,7 +48,7 @@ std::wstring widen(const std::string& text) {
 
 class OverlappedChannel final : public IByteChannel {
  public:
-  OverlappedChannel(HANDLE handle, std::uint64_t id) : handle_(handle), id_(id) {
+  explicit OverlappedChannel(HANDLE handle) : handle_(handle) {
     read_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     write_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   }
@@ -169,7 +172,6 @@ class OverlappedChannel final : public IByteChannel {
   HANDLE handle_{INVALID_HANDLE_VALUE};
   HANDLE read_event_{nullptr};
   HANDLE write_event_{nullptr};
-  std::uint64_t id_{0};
   bool closed_{false};
 };
 
@@ -213,7 +215,7 @@ PipeListener& PipeListener::operator=(PipeListener&& other) noexcept {
 
 PipeListener::~PipeListener() { close(); }
 
-bool PipeListener::valid() const noexcept { return handle_ != 0; }
+bool PipeListener::valid() const noexcept { return cancel_event_ != 0; }
 
 void PipeListener::close() noexcept {
   if (handle_ != 0) {
@@ -258,11 +260,32 @@ Result<PipeListener> PipeListener::create(const ListenerOptions& options) {
 }
 
 Result<ChannelPtr> PipeListener::accept(const std::atomic<bool>& cancel) {
-  if (handle_ == 0) {
+  if (cancel_event_ == 0) {
     return Status(ErrCode::Closed, "listener is closed");
   }
-  HANDLE handle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle_));
   HANDLE cancel_event = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(cancel_event_));
+  const std::wstring full = pipe_path(endpoint_);
+  // Every permitted instance was handed out. The endpoint stays open and serves
+  // the next client as soon as one of those connections has ended.
+  while (handle_ == 0) {
+    if (cancel.load(std::memory_order_acquire)) {
+      return Status(ErrCode::Cancelled, "accept was cancelled");
+    }
+    HANDLE instance = create_instance(full, options_, false);
+    if (instance != INVALID_HANDLE_VALUE) {
+      handle_ = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(instance));
+      break;
+    }
+    const DWORD create_error = GetLastError();
+    if (create_error != ERROR_PIPE_BUSY) {
+      return Status(ErrCode::IoError, "cannot create the next pipe instance",
+                    "win32 error " + std::to_string(create_error));
+    }
+    if (WaitForSingleObject(cancel_event, 25) == WAIT_OBJECT_0) {
+      return Status(ErrCode::Cancelled, "accept was cancelled");
+    }
+  }
+  HANDLE handle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle_));
 
   OVERLAPPED overlapped{};
   overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -273,13 +296,10 @@ Result<ChannelPtr> PipeListener::accept(const std::atomic<bool>& cancel) {
 
   BOOL connected = ConnectNamedPipe(handle, &overlapped);
   DWORD error = connected ? ERROR_SUCCESS : GetLastError();
-  bool pending = false;
-  if (!connected && error == ERROR_IO_PENDING) {
-    pending = true;
-  } else if (!connected && error == ERROR_PIPE_CONNECTED) {
+  if (!connected && error == ERROR_PIPE_CONNECTED) {
     connected = TRUE;
   }
-
+  bool pending = !connected && error == ERROR_IO_PENDING;
   while (pending) {
     HANDLE waits[2] = {overlapped.hEvent, cancel_event};
     const DWORD wait = WaitForMultipleObjects(2, waits, FALSE, 25);
@@ -294,41 +314,19 @@ Result<ChannelPtr> PipeListener::accept(const std::atomic<bool>& cancel) {
       pending = false;
       break;
     }
-    if (wait == WAIT_OBJECT_0 + 1 || cancel.load(std::memory_order_acquire)) {
+    const bool cancelled = wait == WAIT_OBJECT_0 + 1 || cancel.load(std::memory_order_acquire);
+    if (cancelled || wait == WAIT_FAILED) {
+      // The request refers to this stack frame, so it must have ended before the
+      // frame does. A client that connected meanwhile is met by the next accept.
+      DWORD transferred = 0;
       CancelIoEx(handle, &overlapped);
+      (void)GetOverlappedResult(handle, &overlapped, &transferred, TRUE);
       CloseHandle(overlapped.hEvent);
-      return Status(ErrCode::Cancelled, "accept was cancelled");
-    }
-    if (wait == WAIT_FAILED) {
-      CloseHandle(overlapped.hEvent);
-      return Status(ErrCode::IoError, "accept wait failed");
+      return cancelled ? Status(ErrCode::Cancelled, "accept was cancelled")
+                       : Status(ErrCode::IoError, "accept wait failed");
     }
   }
-
   CloseHandle(overlapped.hEvent);
-
-  const std::wstring full = pipe_path(endpoint_);
-  const auto replace_instance = [this, &full]() -> VoidResult {
-    ListenerOptions next_options = options_;
-    if (next_options.name.empty()) {
-      next_options.name = endpoint_;
-    }
-    HANDLE replacement = create_instance(full, next_options, false);
-    if (replacement == INVALID_HANDLE_VALUE) {
-      const DWORD create_error = GetLastError();
-      if (handle_ != 0) {
-        CloseHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle_)));
-        handle_ = 0;
-      }
-      return Status(ErrCode::IoError, "cannot create the next pipe instance",
-                    "win32 error " + std::to_string(create_error));
-    }
-    if (handle_ != 0) {
-      CloseHandle(reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle_)));
-    }
-    handle_ = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(replacement));
-    return VoidResult{};
-  };
 
   if (!connected) {
     if (error == ERROR_OPERATION_ABORTED) {
@@ -338,28 +336,28 @@ Result<ChannelPtr> PipeListener::accept(const std::atomic<bool>& cancel) {
       // A peer connected and vanished before the connection completed. The
       // instance is spent, so it is replaced and the event is reported as a
       // benign, retryable outcome rather than as a listener failure. Leaving the
-      // dead instance in place would wedge the endpoint permanently.
-      const VoidResult replaced = replace_instance();
-      if (!replaced.ok()) {
-        return replaced.status();
+      // dead instance in place would wedge the endpoint permanently. When no
+      // further instance is permitted, the spent one is made ready again.
+      HANDLE fresh = create_instance(full, options_, false);
+      if (fresh != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        handle_ = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(fresh));
+      } else if (!DisconnectNamedPipe(handle)) {
+        CloseHandle(handle);
+        handle_ = 0;
       }
       return Status(ErrCode::Unavailable, "peer vanished before the connection completed");
     }
     return Status(ErrCode::IoError, "accept failed", "win32 error " + std::to_string(error));
   }
 
-  // Ownership of the connected instance passes to the caller, so the listener
-  // gives up its handle before the replacement is created. Otherwise the
-  // replacement path would close the very connection being handed over.
-  handle_ = 0;
-  const VoidResult replaced = replace_instance();
-  if (!replaced.ok()) {
-    CloseHandle(handle);
-    return replaced.status();
-  }
-
-  static std::atomic<std::uint64_t> counter{0};
-  return ChannelPtr(new OverlappedChannel(handle, counter.fetch_add(1)));
+  // Ownership of the connected instance passes to the caller. The next instance
+  // is created at once so that the name is never without one; when no further
+  // instance is permitted, the next accept waits for it instead of giving up
+  // this connection and the listener with it.
+  HANDLE next = create_instance(full, options_, false);
+  handle_ = next == INVALID_HANDLE_VALUE ? 0 : static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(next));
+  return ChannelPtr(new OverlappedChannel(handle));
 }
 
 Result<ChannelPtr> connect_endpoint(const std::string& endpoint, Tick connect_timeout_micros) {
@@ -372,7 +370,7 @@ Result<ChannelPtr> connect_endpoint(const std::string& endpoint, Tick connect_ti
     HANDLE handle = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_OVERLAPPED, nullptr);
     if (handle != INVALID_HANDLE_VALUE) {
-      return ChannelPtr(new OverlappedChannel(handle, 0));
+      return ChannelPtr(new OverlappedChannel(handle));
     }
     const DWORD error = GetLastError();
     if (error != ERROR_PIPE_BUSY && error != ERROR_FILE_NOT_FOUND) {
@@ -399,11 +397,14 @@ class SocketChannel final : public IByteChannel {
     if (fd_ < 0) {
       return Status(ErrCode::Closed, "channel is closed");
     }
-    const ssize_t count = ::recv(fd_, out.data(), out.size(), 0);
+    if (out.empty()) {
+      return static_cast<std::size_t>(0);
+    }
+    ssize_t count = 0;
+    do {
+      count = ::recv(fd_, out.data(), out.size(), 0);
+    } while (count < 0 && errno == EINTR);  // an interruption is not the end of the stream
     if (count < 0) {
-      if (errno == EINTR) {
-        return static_cast<std::size_t>(0);
-      }
       return Status(ErrCode::IoError, "socket receive failed");
     }
     if (count == 0) {
@@ -458,10 +459,25 @@ class SocketChannel final : public IByteChannel {
   return std::string("/tmp/ncf-") + name + ".sock";
 }
 
+/// False when the path does not fit, instead of writing past the address.
+[[nodiscard]] bool fill_address(sockaddr_un& address, const std::string& path) {
+  if (path.size() >= sizeof(address.sun_path)) {
+    return false;
+  }
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  return true;
+}
+
+/// Descriptor 0 is a legal descriptor, while a stored 0 means "none".
+[[nodiscard]] std::uint64_t stored_handle(int fd) noexcept { return static_cast<std::uint64_t>(fd) + 1u; }
+[[nodiscard]] int stored_fd(std::uint64_t handle) noexcept { return static_cast<int>(handle - 1u); }
+
 }  // namespace
 
 PipeListener::PipeListener(PipeListener&& other) noexcept
-    : endpoint_(std::move(other.endpoint_)), handle_(other.handle_), cancel_event_(other.cancel_event_) {
+    : endpoint_(std::move(other.endpoint_)), options_(other.options_), handle_(other.handle_),
+      cancel_event_(other.cancel_event_) {
   other.handle_ = 0;
   other.cancel_event_ = 0;
 }
@@ -470,6 +486,7 @@ PipeListener& PipeListener::operator=(PipeListener&& other) noexcept {
   if (this != &other) {
     close();
     endpoint_ = std::move(other.endpoint_);
+    options_ = other.options_;
     handle_ = other.handle_;
     cancel_event_ = other.cancel_event_;
     other.handle_ = 0;
@@ -480,17 +497,19 @@ PipeListener& PipeListener::operator=(PipeListener&& other) noexcept {
 
 PipeListener::~PipeListener() { close(); }
 
-bool PipeListener::valid() const noexcept { return handle_ != 0; }
+bool PipeListener::valid() const noexcept { return cancel_event_ != 0; }
 
 void PipeListener::close() noexcept {
   if (handle_ != 0) {
-    const int fd = static_cast<int>(handle_);
-    ::close(fd);
+    ::close(stored_fd(handle_));
     handle_ = 0;
   }
   if (cancel_event_ != 0) {
-    const int fd = static_cast<int>(cancel_event_);
-    ::close(fd);
+    // The socket file is removed while the name is still locked, so it can only
+    // be this listener's own. The lock file itself stays: removing it would let
+    // two processes lock two different files of one name.
+    ::unlink(unix_path(endpoint_).c_str());
+    ::close(stored_fd(cancel_event_));
     cancel_event_ = 0;
   }
 }
@@ -500,71 +519,74 @@ Result<PipeListener> PipeListener::create(const ListenerOptions& options) {
     return Status(ErrCode::InvalidArgument, "listener name is empty");
   }
   const std::string path = unix_path(options.name);
+  sockaddr_un address{};
+  if (!fill_address(address, path)) {
+    return Status(ErrCode::InvalidArgument, "endpoint path is too long", options.name);
+  }
+  // The file of a listener that died stays behind and must be replaced, the file
+  // of a living one must not. The lock tells them apart: it ends with its
+  // process, whatever happened to that process.
+  const int lock = ::open((path + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  if (lock < 0) {
+    return Status(ErrCode::IoError, "cannot open the endpoint lock file", options.name);
+  }
+  if (::flock(lock, LOCK_EX | LOCK_NB) != 0) {
+    const bool taken = errno == EWOULDBLOCK;
+    ::close(lock);
+    return taken ? Status(ErrCode::AlreadyExists, "an endpoint with this name already exists", options.name)
+                 : Status(ErrCode::IoError, "cannot lock the endpoint name", options.name);
+  }
+  PipeListener listener;
+  listener.endpoint_ = options.name;
+  listener.options_ = options;
+  listener.cancel_event_ = stored_handle(lock);
   const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) {
     return Status(ErrCode::IoError, "cannot create a unix socket");
   }
-  sockaddr_un address{};
-  address.sun_family = AF_UNIX;
-  if (path.size() >= sizeof(address.sun_path)) {
-    ::close(fd);
-    return Status(ErrCode::InvalidArgument, "endpoint path is too long");
-  }
-  std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  listener.handle_ = stored_handle(fd);
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
   ::unlink(path.c_str());
   if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-    ::close(fd);
     return Status(ErrCode::IoError, "cannot bind the endpoint", path);
   }
   if (::listen(fd, static_cast<int>(options.max_instances == 0 ? 16 : options.max_instances)) != 0) {
-    ::close(fd);
     return Status(ErrCode::IoError, "cannot listen on the endpoint", path);
   }
-  int cancel_pipe[2] = {-1, -1};
-  if (::pipe(cancel_pipe) != 0) {
-    ::close(fd);
-    return Status(ErrCode::IoError, "cannot create the cancellation pipe");
-  }
-  PipeListener listener;
-  listener.endpoint_ = options.name;
-  listener.handle_ = static_cast<std::uint64_t>(fd);
-  listener.cancel_event_ = static_cast<std::uint64_t>(cancel_pipe[0]);
-  ::close(cancel_pipe[1]);
   return listener;
 }
 
 Result<ChannelPtr> PipeListener::accept(const std::atomic<bool>& cancel) {
-  if (handle_ == 0) {
+  if (cancel_event_ == 0) {
     return Status(ErrCode::Closed, "listener is closed");
   }
-  const int listen_fd = static_cast<int>(handle_);
-  const int cancel_fd = static_cast<int>(cancel_event_);
+  const int listen_fd = stored_fd(handle_);
   for (;;) {
-    pollfd fds[2] = {};
-    fds[0].fd = listen_fd;
-    fds[0].events = POLLIN;
-    fds[1].fd = cancel_fd;
-    fds[1].events = POLLIN;
-    const int ready = ::poll(fds, 2, 25);
-    if (ready < 0) {
+    pollfd waiting{};
+    waiting.fd = listen_fd;
+    waiting.events = POLLIN;
+    const int ready = ::poll(&waiting, 1, 25);
+    if (ready < 0 && errno != EINTR) {
+      return Status(ErrCode::IoError, "accept poll failed");
+    }
+    if (cancel.load(std::memory_order_acquire)) {
+      return Status(ErrCode::Cancelled, "accept was cancelled");
+    }
+    if (ready <= 0) {
+      continue;
+    }
+    const int fd = ::accept(listen_fd, nullptr, nullptr);
+    if (fd < 0) {
       if (errno == EINTR) {
         continue;
       }
-      return Status(ErrCode::IoError, "accept poll failed");
-    }
-    if (cancel.load(std::memory_order_acquire) || (ready > 0 && (fds[1].revents & POLLIN) != 0)) {
-      return Status(ErrCode::Cancelled, "accept was cancelled");
-    }
-    if (ready > 0 && (fds[0].revents & POLLIN) != 0) {
-      const int fd = ::accept(listen_fd, nullptr, nullptr);
-      if (fd < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return Status(ErrCode::IoError, "accept failed");
+      if (errno == ECONNABORTED) {
+        return Status(ErrCode::Unavailable, "peer vanished before the connection completed");
       }
-      return ChannelPtr(new SocketChannel(fd));
+      return Status(ErrCode::IoError, "accept failed");
     }
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return ChannelPtr(new SocketChannel(fd));
   }
 }
 
@@ -572,22 +594,29 @@ Result<ChannelPtr> connect_endpoint(const std::string& endpoint, Tick connect_ti
   if (endpoint.empty()) {
     return Status(ErrCode::InvalidArgument, "endpoint name is empty");
   }
-  const std::string path = unix_path(endpoint);
-  const Tick start = static_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch().count());
+  sockaddr_un address{};
+  if (!fill_address(address, unix_path(endpoint))) {
+    return Status(ErrCode::InvalidArgument, "endpoint path is too long", endpoint);
+  }
+  const auto start = std::chrono::steady_clock::now();
   for (;;) {
     const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
       return Status(ErrCode::IoError, "cannot create a unix socket");
     }
-    sockaddr_un address{};
-    address.sun_family = AF_UNIX;
-    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
       return ChannelPtr(new SocketChannel(fd));
     }
+    const int error = errno;
     ::close(fd);
-    const Tick now = static_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch().count());
-    if (connect_timeout_micros != 0 && now - start >= connect_timeout_micros) {
+    // Not there yet, not listening yet, or its queue is full: worth another try.
+    if (error != ENOENT && error != ECONNREFUSED && error != EAGAIN && error != EINTR) {
+      return Status(ErrCode::IoError, "cannot connect to the endpoint", endpoint);
+    }
+    const auto waited =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    if (connect_timeout_micros != 0 && static_cast<Tick>(waited.count()) >= connect_timeout_micros) {
       return Status(ErrCode::Unavailable, "endpoint did not become available in time", endpoint);
     }
     ::usleep(25000);

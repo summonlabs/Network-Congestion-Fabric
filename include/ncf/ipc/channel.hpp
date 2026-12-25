@@ -45,8 +45,8 @@ class IByteChannel {
 using ChannelPtr = std::unique_ptr<IByteChannel>;
 
 struct ListenerOptions {
-  /// Endpoint name. On Windows this is a pipe name without the \\.\pipe\
-  /// prefix; on POSIX it is a socket path under the runtime directory.
+  /// Endpoint name. On Windows this is a pipe name without its prefix
+  /// "\\.\pipe\"; on POSIX it is a socket path under the runtime directory.
   std::string name{};
   std::size_t max_instances{limits::kMaxConnections};
   std::size_t buffer_bytes{1u << 16};
@@ -79,7 +79,11 @@ class PipeListener {
   /// created with exactly these values: Windows requires all instances of one
   /// named pipe to agree on their parameters.
   ListenerOptions options_{};
+  /// The instance the next client connects to. Zero while the listener is open
+  /// but every permitted instance is in use; accept() then waits for a free one.
   std::uint64_t handle_{0};
+  /// Windows: the cancellation event. POSIX: the lock file that makes the
+  /// endpoint name exclusive. Non-zero exactly while the listener is open.
   std::uint64_t cancel_event_{0};
 };
 

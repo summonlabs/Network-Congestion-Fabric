@@ -348,6 +348,10 @@ Result<TopologyIndex> TopologyIndex::build(const TopologySnapshot& snapshot) {
   for (std::vector<ResourceId>& members : index.domain_resources_) {
     std::sort(members.begin(), members.end());
   }
+  // Checked here and not in validate_topology: a stored snapshot stays readable.
+  if (index.domains_.size() > limits::kMaxDomains) {
+    return Status(ErrCode::LimitExceeded, "topology exceeds the domain bound");
+  }
   index.domains_.resize(index.domain_resources_.size());
   index.domain_slot_ = std::move(domain_slot);
 

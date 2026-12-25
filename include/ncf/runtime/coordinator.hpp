@@ -6,8 +6,11 @@
 #define NCF_RUNTIME_COORDINATOR_HPP
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -62,7 +65,8 @@ class CoordinatorNode {
   [[nodiscard]] VoidResult run();
 
   void request_stop() noexcept;
-  /// Request stop, unblock and join every worker, close the fabric.
+  /// Request stop, wait for run() to finish on whichever thread serves, unblock
+  /// and join every worker, close the report file and the fabric.
   [[nodiscard]] VoidResult stop();
 
   [[nodiscard]] FabricStats stats() const;
@@ -88,14 +92,25 @@ class CoordinatorNode {
  private:
   CoordinatorNode() = default;
 
-  void accept_loop();
-  void connection_loop(ChannelPtr channel, ConnectionId id);
+  /// Which connection speaks for one publisher incarnation.
+  struct Incarnation {
+    ConnectionId owner{};
+    bool leaving{false};
+  };
+
+  [[nodiscard]] VoidResult accept_loop();
+  void connection_loop(const std::shared_ptr<IByteChannel>& channel, ConnectionId id);
   void evaluation_loop();
-  void add_connection(ConnectionId id, IByteChannel* channel);
+  void claim_incarnation(PublisherId publisher, BootId boot, ConnectionId id);
+  [[nodiscard]] bool speaks_for(PublisherId publisher, BootId boot, ConnectionId id);
+  void release_incarnation(PublisherId publisher, BootId boot, ConnectionId id, FenceReason reason,
+                           const std::string& detail);
+  void join_workers();
+  void add_connection(ConnectionId id, std::shared_ptr<IByteChannel> channel);
   void remove_connection(ConnectionId id);
   void cancel_all_connections();
   void reap_finished_threads();
-  void write_report_line(const Explanation& explanation);
+  void write_report_line(const EvaluationOutcome& outcome, std::size_t authorized, std::size_t suppressed);
   void evaluate_touched_domains(const EvidenceBatch& batch);
 
   CoordinatorOptions options_{};
@@ -103,13 +118,17 @@ class CoordinatorNode {
   PipeListener listener_{};
   std::unique_ptr<Fabric> fabric_{};
   std::atomic<bool> stop_{false};
-  std::thread accept_thread_{};
-  std::thread evaluation_thread_{};
   /// Connection threads paired with a completion flag so that finished threads
   /// can be reaped without ever joining a live one while holding a lock.
   std::vector<std::pair<std::thread, std::shared_ptr<std::atomic<bool>>>> connection_threads_{};
   mutable std::mutex registry_mutex_{};
-  std::vector<std::pair<ConnectionId, IByteChannel*>> connections_{};
+  /// Signalled when run() ends and when an incarnation has been released.
+  std::condition_variable registry_changed_{};
+  bool running_{false};
+  bool stopping_{false};
+  /// Shared, because a stop cancels channels whose threads may end meanwhile.
+  std::vector<std::pair<ConnectionId, std::shared_ptr<IByteChannel>>> connections_{};
+  std::map<std::pair<PublisherId, BootId>, Incarnation> incarnations_{};
   std::atomic<std::uint64_t> next_connection_{1};
   std::atomic<std::uint64_t> connections_accepted_{0};
   std::atomic<std::uint64_t> frames_processed_{0};
@@ -125,7 +144,7 @@ class CoordinatorNode {
  private:
   std::mutex report_mutex_{};
   std::FILE* report_{nullptr};
-  bool joined_{false};
+  bool report_failed_{false};
 };
 
 }  // namespace ncf

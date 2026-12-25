@@ -86,9 +86,11 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
                                               : std::max<std::uint32_t>(2u, recovery.min_improved_samples);
       escalation = false;
     } else {
-      // Establishing a fresh state from a refusal-to-decide.
+      // Establishing a fresh state from a refusal-to-decide. With the recovery
+      // phase switched off, a previously congested level still falls only after
+      // the de-escalation count.
       target = state_of(proposal.upward);
-      required = 1;
+      required = prior_severity >= Severity::Congested ? at_least_one(hysteresis.deescalate_samples) : 1u;
       escalation = false;
     }
   } else if (proposal.upward > current_severity) {
@@ -118,7 +120,11 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
     state.candidate = state.state;
     state.candidate_streak = 0;
     state.last_authoritative_tick = now;
-    state.last_committed_severity = current_severity;
+    if (state.state != CongestionState::Recovering) {
+      state.last_committed_severity = current_severity;
+    }
+    // Fresh evidence confirmed the level under the current policy and authority.
+    state.requires_revalidation = false;
     result.committed = state.state;
     result.reason = "steady";
     return result;
@@ -132,6 +138,7 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
     state.candidate = state.state;
     state.candidate_streak = 0;
     state.last_authoritative_tick = now;
+    state.requires_revalidation = false;
     result.committed = state.state;
     result.reason = "steady";
     return result;
@@ -155,7 +162,7 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
       return result;
     }
   }
-  if (state.state == CongestionState::Recovering && recovery.recovering_hold_ticks > 0 &&
+  if (!escalation && state.state == CongestionState::Recovering && recovery.recovering_hold_ticks > 0 &&
       state.last_change_tick != kNoTick) {
     if (elapsed_since(now, state.last_change_tick) < recovery.recovering_hold_ticks) {
       result.committed = state.state;
@@ -171,6 +178,7 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
   }
 
   // ---- Commit ------------------------------------------------------------
+  const bool was_recovering = state.state == CongestionState::Recovering;
   state.state = target;
   state.candidate = CongestionState::Unknown;
   state.candidate_streak = 0;
@@ -178,7 +186,9 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
   ++state.transition_count;
   if (is_authoritative(target)) {
     state.last_authoritative_tick = now;
-    state.last_committed_severity = severity_of(target).value_or(Severity::Clear);
+    if (target != CongestionState::Recovering) {
+      state.last_committed_severity = severity_of(target).value_or(Severity::Clear);
+    }
     state.requires_revalidation = false;
   }
   result.committed = target;
@@ -187,7 +197,9 @@ HysteresisStep HysteresisEngine::step(DomainState& state, const SeverityProposal
     result.reason = "recovery-started";
   } else if (escalation) {
     result.reason = "escalated";
-  } else if (target == CongestionState::Clear) {
+  } else if (current_indeterminate) {
+    result.reason = "established";
+  } else if (was_recovering && target == CongestionState::Clear) {
     result.reason = "recovery-complete";
   } else {
     result.reason = "downgraded";

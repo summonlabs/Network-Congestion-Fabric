@@ -4,6 +4,8 @@
 
 #include "ncf/durability/journal.hpp"
 
+#include <algorithm>
+#include <cerrno>
 #include <string>
 #include <utility>
 
@@ -147,7 +149,8 @@ Journal::Journal(Journal&& other) noexcept
       options_(other.options_),
       file_(other.file_),
       size_(other.size_),
-      next_sequence_(other.next_sequence_) {
+      next_sequence_(other.next_sequence_),
+      first_(other.first_) {
   other.file_ = nullptr;
   other.size_ = 0;
   other.next_sequence_ = 1;
@@ -161,6 +164,7 @@ Journal& Journal::operator=(Journal&& other) noexcept {
     file_ = other.file_;
     size_ = other.size_;
     next_sequence_ = other.next_sequence_;
+    first_ = other.first_;
     other.file_ = nullptr;
     other.size_ = 0;
     other.next_sequence_ = 1;
@@ -188,8 +192,8 @@ Result<Journal> Journal::open(const std::filesystem::path& path, const JournalOp
   if (path.empty()) {
     return Status(ErrCode::InvalidArgument, "journal path is empty");
   }
-  std::error_code error;
-  if (path.has_parent_path()) {
+  if (path.has_parent_path() && !options.read_only) {
+    std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
     if (error) {
       return Status(ErrCode::IoError, "cannot create the journal directory", error.message());
@@ -200,18 +204,27 @@ Result<Journal> Journal::open(const std::filesystem::path& path, const JournalOp
   journal.path_ = path;
   journal.options_ = options;
 
-  const bool exists = std::filesystem::exists(path, error);
-  if (error) {
-    return Status(ErrCode::IoError, "cannot stat the journal", error.message());
-  }
-
-  const char* mode = options.read_only ? "rb" : (exists ? "r+b" : "w+b");
-  journal.file_ = std::fopen(path.string().c_str(), mode);
-  if (journal.file_ == nullptr && !exists && !options.read_only) {
-    journal.file_ = std::fopen(path.string().c_str(), "w+b");
+  journal.file_ = internal::open_file(path, options.read_only ? "rb" : "r+b");
+  if (journal.file_ == nullptr && errno == ENOENT && !options.read_only) {
+    // Created by an append, which leaves alone what another store may have
+    // written since the attempt above.
+    std::FILE* created = internal::open_file(path, "ab");
+    if (created != nullptr) {
+      std::fclose(created);
+      const VoidResult entered = internal::sync_directory(path.parent_path());
+      if (!entered.ok()) {
+        return entered.status();
+      }
+      journal.file_ = internal::open_file(path, "r+b");
+    }
   }
   if (journal.file_ == nullptr) {
-    return Status(ErrCode::IoError, "cannot open the journal", path.string());
+    return Status(ErrCode::IoError, "cannot open the journal", internal::path_text(path));
+  }
+  // Records go to the file in one piece and nothing of a failed write stays
+  // behind in a buffer.
+  if (std::setvbuf(journal.file_, nullptr, _IONBF, 0) != 0) {
+    return Status(ErrCode::IoError, "cannot switch the journal to direct writes");
   }
 
   const Result<std::uint64_t> size = internal::stream_size(journal.file_);
@@ -271,21 +284,34 @@ VoidResult Journal::append(RecordType type, EpochId epoch, std::uint64_t generat
   header.header_crc = header.computed_header_crc();
 
   const std::array<std::byte, kRecordHeaderSize> header_bytes = encode_header(header);
-  VoidResult result = write_all(header_bytes);
-  if (!result.ok()) {
-    return result;
-  }
-  result = write_all(payload);
-  if (!result.ok()) {
-    return result;
-  }
+  std::vector<std::byte> record;
+  record.reserve(kRecordHeaderSize + payload.size());
+  record.insert(record.end(), header_bytes.begin(), header_bytes.end());
+  record.insert(record.end(), payload.begin(), payload.end());
+  const std::uint64_t start = size_;
   size_ = projected;
   ++next_sequence_;
-
-  if (options_.sync_on_append) {
-    return sync();
+  VoidResult result = write_all(record);
+  if (!result.ok()) {
+    return withdraw(start, result);
+  }
+  result = internal::flush_stream(file_, options_.sync_on_append);
+  if (!result.ok()) {
+    return withdraw(start, result);
+  }
+  if (start == 0) {
+    first_ = header_bytes;
   }
   return VoidResult{};
+}
+
+VoidResult Journal::withdraw(std::uint64_t start, const VoidResult& failure) {
+  if (truncate_to(start).ok()) {
+    return failure;
+  }
+  close();
+  return Status(failure.status().code(), failure.status().message(),
+                "the record could not be taken back; the journal is closed and has to be opened again");
 }
 
 VoidResult Journal::sync() {
@@ -320,12 +346,21 @@ Result<JournalReplay> Journal::replay() const {
   bool stopped_early = false;
   while (offset < data.size()) {
     if (data.size() - offset < kRecordHeaderSize) {
-      result.status = saw_record ? ReplayStatus::TruncatedTail : ReplayStatus::Empty;
+      result.status = ReplayStatus::TruncatedTail;
       result.detail = "trailing bytes are shorter than a record header";
       stopped_early = true;
       break;
     }
     const RecordHeader header = decode_header(std::span<const std::byte, kRecordHeaderSize>(data.data() + offset, kRecordHeaderSize));
+    if (header.magic != kRecordMagic &&
+        std::all_of(data.begin() + static_cast<std::ptrdiff_t>(offset), data.end(),
+                    [](std::byte value) { return value == std::byte{0}; })) {
+      // The file had grown for an append whose bytes never reached the disk.
+      result.status = ReplayStatus::TruncatedTail;
+      result.detail = "the bytes of the last append were never written";
+      stopped_early = true;
+      break;
+    }
     if (header.magic != kRecordMagic) {
       result.status = ReplayStatus::Corrupt;
       result.detail = "record header failed its integrity check";
@@ -349,7 +384,7 @@ Result<JournalReplay> Journal::replay() const {
     }
     const std::size_t total = kRecordHeaderSize + header.payload_len;
     if (data.size() - offset < total) {
-      result.status = saw_record ? ReplayStatus::TruncatedTail : ReplayStatus::Empty;
+      result.status = ReplayStatus::TruncatedTail;
       result.detail = "record payload is incomplete";
       stopped_early = true;
       break;
@@ -398,6 +433,7 @@ VoidResult Journal::truncate_to(std::uint64_t valid_bytes) {
   if (valid_bytes > size_) {
     return Status(ErrCode::InvalidArgument, "refusing to grow the journal by truncation");
   }
+  std::clearerr(file_);
   if (std::fflush(file_) != 0) {
     return Status(ErrCode::IoError, "flush before truncation failed");
   }
@@ -417,6 +453,9 @@ VoidResult Journal::truncate_to(std::uint64_t valid_bytes) {
     return seeked;
   }
   size_ = valid_bytes;
+  if (size_ < kRecordHeaderSize) {
+    first_.fill(std::byte{0});
+  }
   const VoidResult synced = sync();
   if (!synced.ok()) {
     return synced;
@@ -431,15 +470,70 @@ VoidResult Journal::rebase(EpochId epoch, std::uint64_t generation) {
   if (file_ == nullptr) {
     return Status(ErrCode::Closed, "journal is not open");
   }
-  std::fclose(file_);
-  file_ = nullptr;
-  std::FILE* fresh = std::fopen(path_.string().c_str(), "w+b");
-  if (fresh == nullptr) {
-    return Status(ErrCode::IoError, "cannot reopen the journal for rebase", path_.string());
+  // Emptied in place: closing and opening the file again could fail in between
+  // and would let go of the lock.
+  const VoidResult emptied = truncate_to(0);
+  if (!emptied.ok()) {
+    return emptied;
   }
-  file_ = fresh;
-  size_ = 0;
   return append(RecordType::Rebase, epoch, generation, TransactionId{}, {});
 }
+
+VoidResult Journal::begin_recovery() {
+  if (file_ == nullptr) {
+    return Status(ErrCode::Closed, "journal is not open");
+  }
+  const VoidResult locked = internal::lock_stream(file_, !options_.read_only);
+  if (!locked.ok()) {
+    return locked;
+  }
+  const Result<std::uint64_t> size = internal::stream_size(file_);
+  VoidResult adopted = size.ok() ? VoidResult{} : VoidResult(size.status());
+  first_.fill(std::byte{0});
+  if (adopted.ok() && size.value() >= kRecordHeaderSize) {
+    adopted = internal::read_start(file_, first_);
+  }
+  if (adopted.ok()) {
+    size_ = size.value();
+    adopted = internal::seek_stream(file_, size_);
+  }
+  if (!adopted.ok()) {
+    end_exclusive();
+  }
+  return adopted;
+}
+
+VoidResult Journal::begin_transaction() {
+  if (options_.read_only) {
+    return Status(ErrCode::Unauthorized, "journal is open read-only");
+  }
+  if (file_ == nullptr) {
+    return Status(ErrCode::Closed, "journal is not open");
+  }
+  const VoidResult locked = internal::lock_stream(file_, true);
+  if (!locked.ok()) {
+    return locked;
+  }
+  const Result<std::uint64_t> size = internal::stream_size(file_);
+  VoidResult current = size.ok() ? VoidResult{} : VoidResult(size.status());
+  bool unchanged = size.ok() && size.value() == size_;
+  if (unchanged && size_ >= kRecordHeaderSize) {
+    std::array<std::byte, kRecordHeaderSize> first{};
+    current = internal::read_start(file_, first);
+    unchanged = first == first_;
+  }
+  if (current.ok() && !unchanged) {
+    current = Status(ErrCode::Conflict, "another store has written the journal since this one last read it");
+  }
+  if (current.ok()) {
+    current = internal::seek_stream(file_, size_);
+  }
+  if (!current.ok()) {
+    end_exclusive();
+  }
+  return current;
+}
+
+void Journal::end_exclusive() noexcept { internal::unlock_stream(file_); }
 
 }  // namespace ncf

@@ -11,6 +11,7 @@
 
 int main(int argc, char** argv) {
   std::string filter;
+  bool exact = false;
   for (int index = 1; index < argc; ++index) {
     const std::string token = argv[index];
     if (token.rfind("--filter=", 0) == 0) {
@@ -20,13 +21,16 @@ int main(int argc, char** argv) {
         std::printf("%s\n", test.name.c_str());
       }
       return 0;
+    } else if (!token.empty() && token.front() != '-') {
+      filter = token;  // the full name of one test
+      exact = true;
     }
   }
 
   std::printf("Network Congestion Fabric %s test suite\n", std::string(ncf::version_string()).c_str());
   int failures = 0;
   int executed = 0;
-  ncf::test::run_all(filter, failures, executed, std::cout);
+  ncf::test::run_all(filter, failures, executed, std::cout, exact);
   std::printf("executed=%d failures=%d\n", executed, failures);
   if (executed == 0) {
     std::printf("no tests matched the filter\n");

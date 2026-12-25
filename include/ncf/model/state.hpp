@@ -67,6 +67,8 @@ struct DomainState {
   PolicyId policy{};
   Hash64 policy_fingerprint{};
   AuthorityGeneration authority_generation{};
+  /// Severity of the last committed state. While the state is Recovering this
+  /// stays the level the domain is recovering from.
   Severity last_committed_severity{Severity::Clear};
   std::uint64_t transition_count{0};
   std::uint64_t evaluation_count{0};

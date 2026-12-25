@@ -8,6 +8,7 @@
 // the resulting congestion state, plans the interventions that state authorizes,
 // and prints the explanation. Nothing here is specific to the fabric build tree.
 
+#include <cstddef>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -126,7 +127,25 @@ int main() {
     std::printf("close failed: %s\n", closed.status().describe().c_str());
     return 1;
   }
-  const bool ok = outcome.value().state == ncf::CongestionState::Severe && !plan.value().authorized.empty();
+  // The evidence is severe on both resources, so the plan has to carry every
+  // intervention of the policy for each of them and may withhold none.
+  const ncf::CongestionPolicy policy = fabric->policy();
+  std::size_t matched = 0;
+  for (const ncf::InterventionRule& rule : policy.interventions) {
+    for (const ncf::EvidenceSample& sample : batch.samples) {
+      for (const ncf::InterventionIntent& intent : plan.value().authorized) {
+        matched += intent.kind == rule.kind && intent.resource == sample.resource &&
+                           intent.basis_severity == ncf::Severity::Severe &&
+                           intent.evaluation == outcome.value().id
+                       ? 1u
+                       : 0u;
+      }
+    }
+  }
+  const bool ok = ingested.value().accepted == batch.samples.size() &&
+                  outcome.value().state == ncf::CongestionState::Severe && outcome.value().authoritative &&
+                  matched == policy.interventions.size() * batch.samples.size() &&
+                  plan.value().authorized.size() == matched && plan.value().suppressed.empty();
   std::printf("consumer-result=%s\n", ok ? "ok" : "unexpected");
   return ok ? 0 : 1;
 }

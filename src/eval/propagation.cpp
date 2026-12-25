@@ -40,7 +40,10 @@ struct Target {
 /// the next hop along every path that contains the node.
 [[nodiscard]] std::vector<std::pair<ResourceId, PathId>> neighbours(const TopologyIndex& topology,
                                                                    ResourceId node,
-                                                                   const PropagationPolicy& policy) {
+                                                                   const PropagationPolicy& policy,
+                                                                   std::size_t max_paths,
+                                                                   std::set<PathId>& considered,
+                                                                   bool& truncated) {
   std::vector<std::pair<ResourceId, PathId>> out;
   if (policy.follow_links) {
     for (const ResourceId successor : topology.successors(node)) {
@@ -53,15 +56,17 @@ struct Target {
       if (record == nullptr) {
         continue;
       }
-      const auto position = std::find(record->hops.begin(), record->hops.end(), node);
-      if (position == record->hops.end()) {
+      if (considered.size() >= max_paths && considered.find(path_id) == considered.end()) {
+        truncated = true;
         continue;
       }
-      const auto next = position + 1;
-      if (next == record->hops.end()) {
-        continue;
+      considered.insert(path_id);
+      // A path may cross the node more than once; every crossing has a next hop.
+      for (std::size_t hop = 0; hop + 1 < record->hops.size(); ++hop) {
+        if (record->hops[hop] == node) {
+          out.emplace_back(record->hops[hop + 1], path_id);
+        }
       }
-      out.emplace_back(*next, path_id);
     }
   }
   std::sort(out.begin(), out.end(), [](const auto& left, const auto& right) {
@@ -79,7 +84,7 @@ struct Target {
 Result<PropagationResult> PropagationEngine::propagate(const TopologyIndex& topology,
                                                        const std::vector<Source>& sources,
                                                        const PropagationPolicy& policy,
-                                                       std::size_t max_edges) {
+                                                       std::size_t max_edges, std::size_t max_paths) {
   PropagationResult out;
   if (!policy.enabled || policy.max_depth == 0 || sources.empty()) {
     return out;
@@ -98,6 +103,7 @@ Result<PropagationResult> PropagationEngine::propagate(const TopologyIndex& topo
                 ordered.end());
 
   std::map<ResourceId, Target> best;
+  std::set<PathId> considered;
 
   for (const Source& source : ordered) {
     if (source.severity == Severity::Clear || !topology.contains(source.resource)) {
@@ -111,7 +117,7 @@ Result<PropagationResult> PropagationEngine::propagate(const TopologyIndex& topo
     for (std::uint32_t depth = 1; depth <= policy.max_depth && !frontier.empty(); ++depth) {
       std::vector<std::pair<ResourceId, std::uint32_t>> next;
       for (const auto& node : frontier) {
-        for (const auto& neighbour : neighbours(topology, node.first, policy)) {
+        for (const auto& neighbour : neighbours(topology, node.first, policy, max_paths, considered, out.truncated)) {
           if (visited.find(neighbour.first) != visited.end()) {
             continue;
           }

@@ -102,6 +102,27 @@ namespace {
   return writer.ok() ? VoidResult{} : VoidResult(writer.status());
 }
 
+/// Every field was present and nothing follows them.
+[[nodiscard]] VoidResult reader_status(const ByteReader& reader) {
+  if (!reader.ok()) {
+    return reader.status();
+  }
+  if (!reader.exhausted()) {
+    return Status(ErrCode::Malformed, "durable payload carries trailing bytes");
+  }
+  return VoidResult{};
+}
+
+/// Whether a stored enumerator is one this version defines.
+template <class Enum>
+[[nodiscard]] constexpr bool is_defined(Enum value, Enum last) noexcept {
+  return static_cast<std::uint64_t>(value) <= static_cast<std::uint64_t>(last);
+}
+
+[[nodiscard]] Status undefined_value() {
+  return Status(ErrCode::Malformed, "durable payload carries an undefined value");
+}
+
 }  // namespace
 
 Result<std::vector<std::byte>> Store::encode_policy(const CongestionPolicy& policy) {
@@ -270,8 +291,19 @@ Result<CongestionPolicy> Store::decode_policy(std::span<const std::byte> payload
   policy.min_agreeing_rules_for_watch = reader.u32();
   policy.min_agreeing_rules_for_congested = reader.u32();
   policy.min_agreeing_rules_for_severe = reader.u32();
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (!is_defined(policy.contradiction.mode, ContradictionPolicy::Mode::PreferNewest) ||
+      !is_defined(policy.propagation.max_induced_severity, Severity::Severe) ||
+      std::any_of(policy.rules.begin(), policy.rules.end(),
+                  [](const ThresholdRule& rule) {
+                    return !is_defined(rule.metric, MetricKind::Count) || !is_defined(rule.op, ThresholdOp::AtMost);
+                  }) ||
+      std::any_of(policy.interventions.begin(), policy.interventions.end(), [](const InterventionRule& rule) {
+        return !is_defined(rule.at_least, Severity::Severe) || !is_defined(rule.kind, InterventionKind::Count);
+      })) {
+    return undefined_value();
   }
   const VoidResult valid = validate_policy(policy);
   if (!valid.ok()) {
@@ -330,11 +362,15 @@ Result<DomainState> Store::decode_domain_state(std::span<const std::byte> payloa
   state.transition_count = reader.u64();
   state.evaluation_count = reader.u64();
   state.requires_revalidation = reader.boolean();
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
   }
   if (!state.domain.valid()) {
     return Status(ErrCode::Malformed, "durable domain state has no domain identity");
+  }
+  if (!is_defined(state.state, CongestionState::Conflict) || !is_defined(state.candidate, CongestionState::Conflict) ||
+      !is_defined(state.last_committed_severity, Severity::Severe)) {
+    return undefined_value();
   }
   return state;
 }
@@ -443,8 +479,13 @@ Result<TopologySnapshot> Store::decode_topology(std::span<const std::byte> paylo
     }
     topology.paths.push_back(std::move(path));
   }
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (std::any_of(topology.resources.begin(), topology.resources.end(), [](const ResourceRecord& record) {
+        return !is_defined(record.kind, ResourceKind::PathGroup);
+      })) {
+    return undefined_value();
   }
   const VoidResult valid = validate_topology(topology);
   if (!valid.ok()) {
@@ -495,8 +536,8 @@ Result<CapacitySnapshot> Store::decode_capacity(std::span<const std::byte> paylo
     entry.admissible_bps = reader.u64();
     capacity.entries.push_back(entry);
   }
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
   }
   const VoidResult valid = validate_capacity(capacity);
   if (!valid.ok()) {
@@ -543,11 +584,15 @@ Result<InterventionRecord> Store::decode_intervention(std::span<const std::byte>
   record.provenance = ProvenanceId::from_value(reader.u64());
   record.recorded_tick = reader.u64();
   record.parameter = reader.u64();
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
   }
   if (!record.id.valid() || !record.domain.valid()) {
     return Status(ErrCode::Malformed, "durable intervention record is missing its identity");
+  }
+  if (!is_defined(record.kind, InterventionKind::MakeRecoveryPlanEligible) ||
+      !is_defined(record.basis_severity, Severity::Severe)) {
+    return undefined_value();
   }
   return record;
 }
@@ -582,11 +627,14 @@ Result<FenceRecord> Store::decode_fence(std::span<const std::byte> payload) {
   record.issued_tick = reader.u64();
   record.provenance = ProvenanceId::from_value(reader.u64());
   record.detail = reader.text(kMaxDurableNote);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
   }
   if (!record.id.valid() || !record.publisher.valid() || !record.boot.valid()) {
     return Status(ErrCode::Malformed, "durable fence record is missing its identity");
+  }
+  if (!is_defined(record.reason, FenceReason::Manual)) {
+    return undefined_value();
   }
   return record;
 }
@@ -617,8 +665,11 @@ Result<HistoryEntry> Store::decode_history(std::span<const std::byte> payload) {
   entry.evaluation = EvaluationId::from_value(reader.u64());
   entry.epoch = EpochId::from_value(reader.u64());
   entry.reason = reader.text(kMaxDurableNote);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (!is_defined(entry.from, CongestionState::Conflict) || !is_defined(entry.to, CongestionState::Conflict)) {
+    return undefined_value();
   }
   return entry;
 }
@@ -653,8 +704,11 @@ Result<AttemptRecord> Store::decode_attempt(std::span<const std::byte> payload) 
   record.recorded_tick = reader.u64();
   record.provenance = ProvenanceId::from_value(reader.u64());
   record.detail = reader.text(kMaxDurableNote);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (!is_defined(record.kind, MutationKind::ProvenanceAppend) || !is_defined(record.state, AttemptState::Ambiguous)) {
+    return undefined_value();
   }
   return record;
 }
@@ -689,8 +743,11 @@ Result<Provenance> Store::decode_provenance(std::span<const std::byte> payload) 
   provenance.recorded_tick = reader.u64();
   provenance.wall = WallStamp{reader.i64()};
   provenance.note = reader.text(kMaxDurableNote);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (!is_defined(provenance.kind, ProvenanceKind::EpochAdvance)) {
+    return undefined_value();
   }
   return provenance;
 }
@@ -712,8 +769,8 @@ Result<std::tuple<EpochId, BootId, std::uint64_t>> Store::decode_epoch(std::span
   const EpochId epoch = EpochId::from_value(reader.u64());
   const BootId boot = BootId::from_value(reader.u64());
   const std::uint64_t counter = reader.u64();
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
   }
   if (!epoch.valid() || !boot.valid()) {
     return Status(ErrCode::Malformed, "durable epoch record is missing its identity");
@@ -755,8 +812,12 @@ Result<RevalidationRecord> Store::decode_revalidation(std::span<const std::byte>
   record.recorded_tick = reader.u64();
   record.provenance = ProvenanceId::from_value(reader.u64());
   record.detail = reader.text(kMaxDurableNote);
-  if (!reader.ok()) {
-    return reader.status();
+  if (const VoidResult read = reader_status(reader); !read.ok()) {
+    return read.status();
+  }
+  if (!is_defined(record.restored_state, CongestionState::Conflict) ||
+      !is_defined(record.effective_state, CongestionState::Conflict)) {
+    return undefined_value();
   }
   return record;
 }

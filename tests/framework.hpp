@@ -54,7 +54,7 @@ inline void fail(const char* file, int line, const std::string& message) {
   record_failure(stream.str());
 }
 
-void run_all(const std::string& filter, int& failures, int& executed, std::ostream& out);
+void run_all(const std::string& filter, int& failures, int& executed, std::ostream& out, bool exact = false);
 
 }  // namespace ncf::test
 

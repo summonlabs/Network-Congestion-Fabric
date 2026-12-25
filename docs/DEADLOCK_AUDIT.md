@@ -9,13 +9,16 @@ item in the required audit list is addressed explicitly.
 | Lock | Owner | Guards | Held across I/O | Held across callbacks | Recursive |
 | --- | --- | --- | --- | --- | --- |
 | `Fabric::mutex_` | `ncf::Fabric` | policy, topology, domains, publishers, fences, evidence window, intents, explanations, stats | yes (durable commit) | no | no |
-| `CoordinatorNode::registry_mutex_` | `ncf::CoordinatorNode` | live channel registry, connection-thread table, last accept error | no | no | no |
+| `CoordinatorNode::registry_mutex_` | `ncf::CoordinatorNode` | live channel registry, connection-thread table, incarnation owners, run state, last accept error | no | no | no |
 | `CoordinatorNode::report_mutex_` | `ncf::CoordinatorNode` | the JSONL report file | yes (fprintf) | no | no |
 | `ChildProcess::Impl::mutex` | `ncf::ChildProcess` | captured stdout/stderr buffers | no | no | no |
+| file lock on `ncf.journal` | `ncf::Store` | the state directory against other stores, for one commit, checkpoint or recovery | yes (that transaction) | no | no |
 
 There is exactly one lock per object. No lock is ever taken while another lock of
-the same object is held, and no two locks from different objects are ever held at
-the same time, so there is no lock ordering to get wrong and no cycle to form.
+the same object is held. The only two locks ever held at the same time are the
+fabric mutex and, inside it, the file lock of its store. The file lock is always
+the innermost one and is released before the store call returns, so there is no
+lock ordering to get wrong and no cycle to form.
 
 ## Recorded findings and resolutions
 
@@ -38,8 +41,8 @@ the lock.
 ### 3. Mutex re-entry through callbacks
 
 **Not present.** No user-supplied callback is ever invoked while a lock is held.
-The evaluation path copies its inputs, runs the pure evaluator, and only then
-re-enters the lock to commit. `InterventionPlanner::plan` is a pure function of
+The evaluation path runs the pure evaluator and commits its result under one hold
+of the lock, so nothing can change in between. `InterventionPlanner::plan` is a pure function of
 its arguments. Nothing in the runtime can call back into `Fabric` from inside a
 locked region.
 

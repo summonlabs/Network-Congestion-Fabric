@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -134,7 +135,13 @@ class Fabric {
   [[nodiscard]] VoidResult set_capacity(CapacitySnapshot capacity);
 
   [[nodiscard]] CongestionPolicy policy() const;
+  /// The installed topology, or null. The pointer is valid until the next
+  /// set_topology() or the end of the fabric; use shared_topology() where
+  /// another thread may install a topology.
   [[nodiscard]] const TopologyIndex* topology() const;
+  /// The installed topology, or null. The caller shares ownership, so the index
+  /// stays valid while another thread installs the next one.
+  [[nodiscard]] std::shared_ptr<const TopologyIndex> shared_topology() const;
   [[nodiscard]] bool has_topology() const;
 
   // ---- publishers ---------------------------------------------------------
@@ -200,9 +207,20 @@ class Fabric {
   Fabric() = default;
 
   [[nodiscard]] Result<EvaluationOutcome> evaluate_locked(DomainId domain, const EvidenceBatch& batch,
-                                                          const CancellationTokenPtr& token);
+                                                          const CancellationTokenPtr& token,
+                                                          ResourceId only_resource);
+  /// Evaluate a domain against the current-evidence window.
+  [[nodiscard]] Result<EvaluationOutcome> evaluate_window_locked(DomainId domain,
+                                                                 const CancellationTokenPtr& token);
+  /// True when this incarnation is registered and not fenced.
+  [[nodiscard]] bool incarnation_admitted_locked(PublisherId publisher, BootId boot) const;
+  /// Free window entries that no evaluation can use any more.
+  void drop_unusable_evidence_locked(Tick now);
   [[nodiscard]] Result<EvidenceBatch> collect_evidence_locked(DomainId domain) const;
   [[nodiscard]] MutationStamp make_stamp_locked(ProvenanceKind kind) const;
+  /// Store the origin record behind a provenance identity.
+  [[nodiscard]] VoidResult record_provenance_locked(ProvenanceId id, ProvenanceKind kind, PublisherId publisher,
+                                                    BootId boot, const MutationStamp& stamp);
   [[nodiscard]] AuthorityVector authority_locked(DomainId domain) const;
   [[nodiscard]] VoidResult ensure_open_locked() const;
   [[nodiscard]] Result<InterventionPlan> plan_outcome_locked(DomainId domain,
@@ -213,12 +231,13 @@ class Fabric {
   /// Invalidate every generation bound to the previous authority. Requires the
   /// mutex to be held by the caller.
   void invalidate_generations_locked(FenceReason reason);
+  [[nodiscard]] AuthorityGeneration next_generation_locked() const;
 
   mutable std::mutex mutex_{};
   FabricOptions options_{};
   std::shared_ptr<IClock> clock_{};
   std::unique_ptr<Store> store_{};
-  std::unique_ptr<TopologyIndex> topology_{};
+  std::shared_ptr<const TopologyIndex> topology_{};
   std::optional<CapacitySnapshot> capacity_{};
   CongestionPolicy policy_{};
   bool has_policy_{false};

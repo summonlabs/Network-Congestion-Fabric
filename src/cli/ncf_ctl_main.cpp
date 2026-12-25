@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <system_error>
 
 #include "ncf/cli/args.hpp"
 #include "ncf/durability/store.hpp"
@@ -17,7 +19,40 @@ const char* kUsage =
     "  ncf_ctl verify  --state-dir DIR      integrity verification; non-zero exit on any failure\n"
     "  ncf_ctl version\n";
 
+/// A result nobody received is not a success.
+[[nodiscard]] int finish(int code) {
+  if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+    std::fprintf(stderr, "cannot write the output\n");
+    return 1;
+  }
+  return code;
+}
+
+/// Durable text on one line: control characters and backslashes are escaped so
+/// that a stored string cannot pass for a line of this report.
+[[nodiscard]] std::string escaped(const std::string& text) {
+  constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte == 0x7F || c == '\\') {
+      out += "\\x";
+      out += kDigits[byte >> 4];
+      out += kDigits[byte & 0x0F];
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
 [[nodiscard]] ncf::Result<ncf::Store> open_read_only(const std::string& directory, ncf::StoreReplay& report) {
+  // Opening a store creates its directory. A tool that only reads must not.
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error)) {
+    return ncf::Status(ncf::ErrCode::NotFound, "the state directory does not exist", directory);
+  }
   ncf::StoreOptions options;
   options.read_only = true;
   options.tolerate_corrupt_snapshot = true;
@@ -82,7 +117,7 @@ int run_inspect(const std::string& directory) {
   for (const ncf::HistoryEntry& entry : document.history) {
     std::printf("history domain=%s from=%s to=%s tick=%llu reason=%s\n", ncf::to_string(entry.domain).c_str(),
                 std::string(ncf::to_string(entry.from)).c_str(), std::string(ncf::to_string(entry.to)).c_str(),
-                static_cast<unsigned long long>(entry.tick), entry.reason.c_str());
+                static_cast<unsigned long long>(entry.tick), escaped(entry.reason).c_str());
   }
   for (const ncf::InterventionRecord& record : document.interventions) {
     std::printf("intervention=%s kind=%s domain=%s resource=%s basis=%s epoch=%s\n",
@@ -91,7 +126,6 @@ int run_inspect(const std::string& directory) {
                 std::string(ncf::to_string(record.basis_severity)).c_str(),
                 ncf::to_string(record.epoch).c_str());
   }
-  std::fflush(stdout);
   return 0;
 }
 
@@ -102,7 +136,10 @@ int run_verify(const std::string& directory) {
     std::printf("verify=failed detail=%s\n", store.status().describe().c_str());
     return 1;
   }
-  const bool clean = !report.integrity_failure && !report.snapshot_corrupt;
+  // An unfinished attempt is what a crash leaves behind. Any other rejected
+  // record is damage: it was framed as valid and could not be applied.
+  const bool clean = !report.integrity_failure && !report.snapshot_corrupt &&
+                     report.records_rejected <= report.unfinished_attempts;
   std::printf("verify=%s snapshot=%d journal=%s torn_bytes=%llu rejected=%llu unfinished=%llu\n",
               clean ? "clean" : "damaged", report.snapshot_loaded ? 1 : 0,
               std::string(ncf::to_string(report.journal_status)).c_str(),
@@ -117,22 +154,30 @@ int run_verify(const std::string& directory) {
 int main(int argc, char** argv) {
   ncf::cli::Args args(argc, argv);
   const std::string role = args.role();
-  if (role == "version" || role.empty()) {
+  if (role.empty()) {
     std::printf("%s %s\n", std::string(ncf::product_name()).c_str(),
                 std::string(ncf::version_string()).c_str());
-    return role.empty() ? 2 : 0;
+    return finish(2);
   }
-  const std::string directory = args.value_or("state-dir", "");
-  if (directory.empty() && (role == "inspect" || role == "verify")) {
+  const bool reads_store = role == "inspect" || role == "verify";
+  if (!reads_store && role != "version") {
     ncf::cli::Args::print_usage(argv[0], kUsage);
     return 2;
   }
-  if (role == "inspect") {
-    return run_inspect(directory);
+  if (!(reads_store ? args.accept_only({"state-dir="}) : args.accept_only({}))) {
+    std::fprintf(stderr, "%s\n", args.error().c_str());
+    ncf::cli::Args::print_usage(argv[0], kUsage);
+    return 2;
   }
-  if (role == "verify") {
-    return run_verify(directory);
+  if (role == "version") {
+    std::printf("%s %s\n", std::string(ncf::product_name()).c_str(),
+                std::string(ncf::version_string()).c_str());
+    return finish(0);
   }
-  ncf::cli::Args::print_usage(argv[0], kUsage);
-  return 2;
+  const std::string directory = args.value_or("state-dir", "");
+  if (directory.empty()) {
+    ncf::cli::Args::print_usage(argv[0], kUsage);
+    return 2;
+  }
+  return finish(role == "inspect" ? run_inspect(directory) : run_verify(directory));
 }

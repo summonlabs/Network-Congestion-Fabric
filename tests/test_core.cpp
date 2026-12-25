@@ -55,11 +55,11 @@ NCF_TEST(crc32c_incremental_matches_oneshot) {
 }
 
 NCF_TEST(checked_arithmetic_refuses_overflow) {
-  NCF_CHECK(ncf::checked_add(1ull, 2ull).ok());
-  NCF_CHECK_EQ(ncf::checked_add(1ull, 2ull).value(), 3ull);
-  NCF_CHECK(!ncf::checked_add(0xFFFFFFFFFFFFFFFFull, 1ull).ok());
+  NCF_CHECK(ncf::checked_add(std::uint64_t{1}, std::uint64_t{2}).ok());
+  NCF_CHECK_EQ(ncf::checked_add(std::uint64_t{1}, std::uint64_t{2}).value(), 3ull);
+  NCF_CHECK(!ncf::checked_add(std::uint64_t{0xFFFFFFFFFFFFFFFFull}, std::uint64_t{1}).ok());
   NCF_CHECK(!ncf::checked_mul(0xFFFFFFFFFFFFFFFFull, 2ull).ok());
-  NCF_CHECK(!ncf::checked_sub(0ull, 1ull).ok());
+  NCF_CHECK(!ncf::checked_sub(std::uint64_t{0}, std::uint64_t{1}).ok());
   NCF_CHECK(!ncf::checked_div(1ull, 0ull).ok());
   NCF_CHECK_EQ(ncf::saturating_add(0xFFFFFFFFFFFFFFFFull, 5ull), 0xFFFFFFFFFFFFFFFFull);
   NCF_CHECK_EQ(ncf::saturating_sub(3ull, 9ull), 0ull);

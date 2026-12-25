@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <system_error>
@@ -36,9 +37,10 @@ class TempDir {
  public:
   explicit TempDir(const std::string& label) {
     static std::atomic<std::uint64_t> counter{0};
+    static const std::uint64_t process = std::random_device{}();  // test programs run side by side
     const std::uint64_t suffix = counter.fetch_add(1);
     std::error_code error;
-    path_ = std::filesystem::temp_directory_path(error) / ("ncf-test-" + label + "-" +
+    path_ = std::filesystem::temp_directory_path(error) / ("ncf-test-" + label + "-" + std::to_string(process) + "-" +
                                                            std::to_string(suffix));
     std::filesystem::remove_all(path_, error);
     std::filesystem::create_directories(path_, error);

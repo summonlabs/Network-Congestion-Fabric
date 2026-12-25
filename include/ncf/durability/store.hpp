@@ -121,15 +121,18 @@ struct DurableDocument {
 };
 
 struct StoreOptions {
-  std::uint64_t max_history_entries{limits::kMaxDurableHistoryEntries};
+  /// The hard bound is limits::kMaxDurableHistoryEntries.
+  std::uint64_t max_history_entries{1u << 16};
   std::uint64_t max_intervention_records{limits::kMaxInterventionHistory};
+  /// Fences are never aged out: only a record whose incarnation is fenced by a
+  /// later record as well makes room. At the bound a new fence is refused.
   std::uint64_t max_fences{1u << 16};
   std::uint64_t max_attempts{1u << 16};
   std::uint64_t max_provenance{1u << 16};
   std::uint64_t max_domains{limits::kMaxDomains};
   bool sync_on_append{true};
   /// Open without any intent to mutate. A read-only store never truncates a
-  /// torn tail and never rebases the journal.
+  /// torn tail, never rebases the journal and never creates or replaces a file.
   bool read_only{false};
   /// When true a corrupt snapshot is reported and the store continues from an
   /// empty document, replaying whatever journal survives. When false the open
@@ -247,8 +250,14 @@ class Store {
  private:
   [[nodiscard]] VoidResult commit(MutationKind kind, std::span<const std::byte> payload,
                                   const MutationStamp& stamp);
-  [[nodiscard]] VoidResult enforce_growth_limits(MutationKind kind);
-  [[nodiscard]] VoidResult apply_payload(MutationKind kind, std::span<const std::byte> payload);
+  /// Append intent, payload and commit of one mutation.
+  [[nodiscard]] VoidResult write_transaction(MutationKind kind, std::span<const std::byte> payload,
+                                             const MutationStamp& stamp);
+  /// Load the snapshot and replay the journal into an empty document.
+  [[nodiscard]] static VoidResult recover(Store& store);
+  /// Read a freshly written snapshot back and apply it to a scratch document.
+  [[nodiscard]] VoidResult verify_candidate(const std::filesystem::path& candidate, std::size_t record_count,
+                                            const SnapshotOptions& snapshot_options) const;
 
   std::filesystem::path directory_{};
   std::filesystem::path journal_path_{};
@@ -261,7 +270,7 @@ class Store {
   std::uint64_t pruned_records_{0};
   bool open_{false};
 
-  void prune_document() noexcept;
+  void prune_document();
 };
 
 }  // namespace ncf

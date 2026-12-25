@@ -191,8 +191,11 @@ VoidResult validate_policy(CongestionPolicy& policy) {
   std::vector<MetricKind> seen;
   seen.reserve(policy.rules.size());
   for (const ThresholdRule& rule : policy.rules) {
-    if (rule.metric == MetricKind::Unknown || rule.metric == MetricKind::Count) {
+    if (rule.metric == MetricKind::Unknown || static_cast<std::uint16_t>(rule.metric) >= kMetricKindCount) {
       return Status(ErrCode::PolicyRejected, "threshold rule names an unknown metric kind");
+    }
+    if (static_cast<std::uint8_t>(rule.op) > static_cast<std::uint8_t>(ThresholdOp::AtMost)) {
+      return Status(ErrCode::PolicyRejected, "threshold rule names an unknown comparison");
     }
     if (std::find(seen.begin(), seen.end(), rule.metric) != seen.end()) {
       return Status(ErrCode::PolicyRejected, "threshold rule metric kind is duplicated");
@@ -265,6 +268,10 @@ VoidResult validate_policy(CongestionPolicy& policy) {
     return Status(ErrCode::PolicyRejected, "future skew bound exceeds the freshness bound");
   }
 
+  if (static_cast<std::uint8_t>(policy.contradiction.mode) >
+      static_cast<std::uint8_t>(ContradictionPolicy::Mode::PreferNewest)) {
+    return Status(ErrCode::PolicyRejected, "contradiction mode is unknown");
+  }
   if (policy.contradiction.relative_tolerance_ppm > 1000000u) {
     return Status(ErrCode::PolicyRejected, "contradiction relative tolerance exceeds 100 percent");
   }
@@ -278,6 +285,9 @@ VoidResult validate_policy(CongestionPolicy& policy) {
   for (const InterventionRule& rule : policy.interventions) {
     if (rule.kind == InterventionKind::None || rule.kind == InterventionKind::Count) {
       return Status(ErrCode::PolicyRejected, "intervention rule names an invalid kind");
+    }
+    if (static_cast<std::uint8_t>(rule.at_least) > static_cast<std::uint8_t>(Severity::Severe)) {
+      return Status(ErrCode::PolicyRejected, "intervention rule names an unknown severity");
     }
     if (required_authority(rule.kind) == Authority::None) {
       return Status(ErrCode::PolicyRejected, "intervention rule maps to no authority bit");

@@ -118,7 +118,9 @@ struct JournalOptions {
 /// Durability contract: append() returns only after the bytes are in the file
 /// and, when sync_on_append is set, after the file has been flushed to stable
 /// storage. A record whose bytes are partially written is detected on replay and
-/// reported as a torn tail rather than parsed.
+/// reported as a torn tail rather than parsed. A failed append is cut off again
+/// at once; when even that fails the journal closes, so that nothing is ever
+/// written behind damaged bytes.
 class Journal {
  public:
   Journal() = default;
@@ -143,6 +145,18 @@ class Journal {
   /// Discard all content and start a fresh file with a rebase marker.
   [[nodiscard]] VoidResult rebase(EpochId epoch, std::uint64_t generation);
 
+  /// Lock the file against other stores and adopt its present content as this
+  /// journal's view: what replay() reads next is what later commits build on.
+  /// A read-only journal shares the lock with other readers.
+  [[nodiscard]] VoidResult begin_recovery();
+  /// Lock the file against other stores for one transaction. Refused with
+  /// ErrCode::Conflict when another store has written the journal since this
+  /// one last read or wrote it, because appending from an outdated view would
+  /// overwrite records already reported as durable.
+  [[nodiscard]] VoidResult begin_transaction();
+  /// Release the lock taken by begin_recovery() or begin_transaction().
+  void end_exclusive() noexcept;
+
   [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
   [[nodiscard]] bool open_for_write() const noexcept { return file_ != nullptr && !options_.read_only; }
   [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
@@ -155,12 +169,17 @@ class Journal {
 
  private:
   [[nodiscard]] VoidResult write_all(std::span<const std::byte> bytes);
+  /// Take a failed append back and hand on its status.
+  [[nodiscard]] VoidResult withdraw(std::uint64_t start, const VoidResult& failure);
 
   std::filesystem::path path_{};
   JournalOptions options_{};
   std::FILE* file_{nullptr};
   std::uint64_t size_{0};
   std::uint64_t next_sequence_{1};
+  /// Header of the first record. Every rebase writes a new one, so together with
+  /// the size it tells whether another store has changed the file.
+  std::array<std::byte, kRecordHeaderSize> first_{};
 };
 
 }  // namespace ncf

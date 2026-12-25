@@ -51,6 +51,8 @@ struct ScenarioResult {
   std::uint64_t authorized{0};
   std::uint64_t suppressed{0};
   std::uint64_t explanation_bytes{0};
+  /// False when any part of the scenario was refused: its numbers are partial.
+  bool completed{false};
 };
 
 constexpr ncf::MetricKind kMetricPool[] = {
@@ -209,8 +211,11 @@ constexpr ncf::MetricKind kMetricPool[] = {
   const ncf::CongestionPolicy policy = make_policy(scenario);
 
   ncf::ManualClock clock(1000);
-  ncf::DomainState prior;
-  prior.domain = ncf::DomainId::from_value(1);
+  // Every domain carries its own state from one iteration to the next.
+  std::vector<ncf::DomainState> states(static_cast<std::size_t>(scenario.domains));
+  for (std::size_t slot = 0; slot < states.size(); ++slot) {
+    states[slot].domain = ncf::DomainId::from_value(slot + 1);
+  }
 
   ncf::EvaluationContext context;
   context.policy = &policy;
@@ -263,6 +268,7 @@ constexpr ncf::MetricKind kMetricPool[] = {
       request.epoch = context.epoch;
       request.authority = context.authority;
       request.now = context.now;
+      ncf::DomainState& prior = states[static_cast<std::size_t>(domain_index - 1)];
       ncf::Result<ncf::EvaluationOutcome> outcome = ncf::CongestionEvaluator::evaluate(request, prior, context);
       if (!outcome.ok()) {
         std::fprintf(stderr, "benchmark evaluation failed: %s\n", outcome.status().describe().c_str());
@@ -279,10 +285,12 @@ constexpr ncf::MetricKind kMetricPool[] = {
                                                                                  context.now, context.epoch,
                                                                                  context.authority},
                                            {});
-        if (plan.ok()) {
-          result.authorized += plan.value().authorized.size();
-          result.suppressed += plan.value().suppressed.size();
+        if (!plan.ok()) {
+          std::fprintf(stderr, "benchmark planning failed: %s\n", plan.status().describe().c_str());
+          return result;
         }
+        result.authorized += plan.value().authorized.size();
+        result.suppressed += plan.value().suppressed.size();
       }
     }
     clock.advance(1000);
@@ -291,9 +299,10 @@ constexpr ncf::MetricKind kMetricPool[] = {
   // Only completed evaluations are counted: the denominator is work that ran to
   // completion and committed a state, never submissions or enqueues.
   result.elapsed_ms =
-      std::chrono::duration_cast<std::chrono::microseconds>(finished - started).count() / 1000.0;
+      static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(finished - started).count()) / 1000.0;
   result.evaluations_per_second =
       result.elapsed_ms > 0.0 ? (static_cast<double>(result.evaluations) * 1000.0) / result.elapsed_ms : 0.0;
+  result.completed = true;
   return result;
 }
 
@@ -301,11 +310,16 @@ constexpr ncf::MetricKind kMetricPool[] = {
 
 int main(int argc, char** argv) {
   ncf::cli::Args args(argc, argv);
+  if (!args.role().empty() || !args.accept_only({"evaluations=", "out="})) {
+    std::fprintf(stderr, "%s\nusage: ncf_bench [--evaluations N] [--out FILE]\n",
+                 args.role().empty() ? args.error().c_str() : ("unexpected argument " + args.role()).c_str());
+    return 2;
+  }
   bool ok = true;
   const std::uint64_t scale = args.u64_or("evaluations", 256, ok);
   const std::string output = args.value_or("out", "");
-  if (!ok) {
-    std::fprintf(stderr, "invalid numeric option\n");
+  if (!ok || scale == 0) {
+    std::fprintf(stderr, "--evaluations needs a positive number\n");
     return 2;
   }
 
@@ -384,8 +398,13 @@ int main(int argc, char** argv) {
                "scenario,resources,metrics,paths,domains,intervention_rules,iterations,evaluations,"
                "elapsed_ms,evaluations_per_second,transitions,authorized,suppressed\n");
 
+  std::size_t completed = 0;
   for (const Scenario& scenario : scenarios) {
     const ScenarioResult result = run_scenario(scenario);
+    if (!result.completed) {
+      break;
+    }
+    ++completed;
     std::fprintf(out, "%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%.1f,%llu,%llu,%llu\n", result.name.c_str(),
                  static_cast<unsigned long long>(result.resources),
                  static_cast<unsigned long long>(result.metrics),
@@ -399,9 +418,19 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(result.suppressed));
     std::fflush(out);
   }
+  bool written = std::ferror(out) == 0;
   if (out != stdout) {
-    std::fclose(out);
+    written = std::fclose(out) == 0 && written;
+  }
+  if (completed != scenarios.size()) {
+    std::fprintf(stderr, "benchmark=failed scenarios=%llu\n", static_cast<unsigned long long>(completed));
+    return 1;
   }
   std::printf("benchmark=complete scenarios=%llu\n", static_cast<unsigned long long>(scenarios.size()));
+  written = std::fflush(stdout) == 0 && std::ferror(stdout) == 0 && written;
+  if (!written) {
+    std::fprintf(stderr, "cannot write the results\n");
+    return 1;
+  }
   return 0;
 }

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ncf/core/hash.hpp"
@@ -101,6 +102,9 @@ struct EvidenceVector {
   std::size_t heartbeats{0};
   Tick newest_observed_tick{kNoTick};
   Tick oldest_accepted_tick{kNoTick};
+  /// Last tick at which every reading the decision used is still inside its own
+  /// freshness bound. kNoTick when no reading was used.
+  Tick fresh_until_tick{kNoTick};
   std::vector<ResourceAssessment> resources{};
   std::vector<ThresholdBinding> bindings{};
   std::vector<ConflictReport> conflicts{};
@@ -122,6 +126,9 @@ struct EvaluationOutcome {
   bool authoritative{false};
   bool requires_revalidation{false};
   EvidenceVector evidence{};
+  /// Every resource with usable evidence and its newest snapshot, ascending.
+  /// Planning reads this list: the sections above are cut at explanation bounds.
+  std::vector<std::pair<ResourceId, EvidenceSnapshotId>> covered{};
   DomainState updated{};
   AuthorityVector authority{};
   PolicyId policy{};

@@ -16,8 +16,6 @@ namespace ncf {
 
 namespace {
 
-constexpr std::size_t kMaxDomainsEvaluatedPerBatch = 256;
-
 [[nodiscard]] BootId derive_boot(EpochId epoch, Tick tick, std::uint64_t counter) noexcept {
   Hasher hasher;
   hasher.update_u64(epoch.value());
@@ -72,7 +70,7 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options, std::
     if (document.has_topology) {
       Result<TopologyIndex> index = TopologyIndex::build(document.topology);
       if (index.ok()) {
-        fabric->topology_ = std::make_unique<TopologyIndex>(std::move(index.value()));
+        fabric->topology_ = std::make_shared<const TopologyIndex>(std::move(index.value()));
         fabric->open_report_.topology_restored = true;
       }
     }
@@ -102,6 +100,11 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options, std::
 
   if (fabric->durable_) {
     const MutationStamp stamp = fabric->make_stamp_locked(ProvenanceKind::CoordinatorBoot);
+    const VoidResult origin = fabric->record_provenance_locked(stamp.provenance, ProvenanceKind::CoordinatorBoot,
+                                                               PublisherId{}, fabric->boot_, stamp);
+    if (!origin.ok()) {
+      return origin.status();
+    }
 
     if (!fabric->open_report_.policy_restored) {
       const VoidResult written = fabric->store_->set_policy(fabric->policy_, stamp);
@@ -129,6 +132,9 @@ Result<std::unique_ptr<Fabric>> Fabric::open(const FabricOptions& options, std::
       updated.state = demoted;
       updated.candidate = CongestionState::Unknown;
       updated.candidate_streak = 0;
+      // Ticks of the previous process are not comparable with this clock.
+      updated.last_change_tick = kNoTick;
+      updated.last_evaluated_tick = kNoTick;
       updated.requires_revalidation = true;
       updated.epoch = fabric->epoch_;
       updated.authority_generation = fabric->authority_generation_;
@@ -183,6 +189,22 @@ MutationStamp Fabric::make_stamp_locked(ProvenanceKind kind) const {
   stamp.provenance = compute_provenance_id(kind, PublisherId{}, boot_, epoch_, stamp.tick);
   stamp.attempt = AttemptId::from_value(stamp.provenance.value());
   return stamp;
+}
+
+VoidResult Fabric::record_provenance_locked(ProvenanceId id, ProvenanceKind kind, PublisherId publisher,
+                                            BootId boot, const MutationStamp& stamp) {
+  Provenance origin;
+  origin.id = id;
+  origin.kind = kind;
+  origin.publisher = publisher;
+  origin.boot = boot;
+  origin.epoch = stamp.epoch;
+  origin.attempt = stamp.attempt;
+  origin.recorded_tick = stamp.tick;
+  if (options_.record_wall_time) {
+    origin.wall = WallStamp::wall_now();
+  }
+  return store_->append_provenance(origin, stamp);
 }
 
 AuthorityVector Fabric::authority_locked(DomainId domain) const {
@@ -240,20 +262,25 @@ VoidResult Fabric::set_policy(CongestionPolicy policy) {
   if (policy.version < policy_.version) {
     return Status(ErrCode::PolicyRejected, "policy version would move backwards");
   }
-  policy_ = std::move(policy);
-  has_policy_ = true;
-  // A policy change is an authority change. Every outstanding intervention is
-  // invalidated until it is revalidated against the new generation.
-  invalidate_generations_locked(FenceReason::PolicyChange);
   if (durable_) {
-    const MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalPolicy);
-    const VoidResult written = store_->set_policy(policy_, stamp);
+    MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalPolicy);
+    stamp.generation = next_generation_locked();
+    VoidResult written =
+        record_provenance_locked(stamp.provenance, ProvenanceKind::LocalPolicy, PublisherId{}, boot_, stamp);
+    if (written.ok()) {
+      written = store_->set_policy(policy, stamp);
+    }
     if (!written.ok()) {
       ++stats_.durability_failures;
       return written;
     }
     ++stats_.durability_commits;
   }
+  policy_ = std::move(policy);
+  has_policy_ = true;
+  // A policy change is an authority change. Every outstanding intervention is
+  // invalidated until it is revalidated against the new generation.
+  invalidate_generations_locked(FenceReason::PolicyChange);
   return VoidResult{};
 }
 
@@ -267,17 +294,22 @@ VoidResult Fabric::set_topology(TopologySnapshot topology) {
   if (!open.ok()) {
     return open;
   }
-  topology_ = std::make_unique<TopologyIndex>(std::move(index.value()));
-  invalidate_generations_locked(FenceReason::TopologyChange);
   if (durable_) {
-    const MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalPolicy);
-    const VoidResult written = store_->set_topology(topology_->snapshot(), stamp);
+    MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalPolicy);
+    stamp.generation = next_generation_locked();
+    VoidResult written =
+        record_provenance_locked(stamp.provenance, ProvenanceKind::LocalPolicy, PublisherId{}, boot_, stamp);
+    if (written.ok()) {
+      written = store_->set_topology(index.value().snapshot(), stamp);
+    }
     if (!written.ok()) {
       ++stats_.durability_failures;
       return written;
     }
     ++stats_.durability_commits;
   }
+  topology_ = std::make_shared<const TopologyIndex>(std::move(index.value()));
+  invalidate_generations_locked(FenceReason::TopologyChange);
   return VoidResult{};
 }
 
@@ -291,16 +323,20 @@ VoidResult Fabric::set_capacity(CapacitySnapshot capacity) {
   if (!open.ok()) {
     return open;
   }
-  capacity_ = std::move(capacity);
   if (durable_) {
     const MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalPolicy);
-    const VoidResult written = store_->set_capacity(*capacity_, stamp);
+    VoidResult written =
+        record_provenance_locked(stamp.provenance, ProvenanceKind::LocalPolicy, PublisherId{}, boot_, stamp);
+    if (written.ok()) {
+      written = store_->set_capacity(capacity, stamp);
+    }
     if (!written.ok()) {
       ++stats_.durability_failures;
       return written;
     }
     ++stats_.durability_commits;
   }
+  capacity_ = std::move(capacity);
   return VoidResult{};
 }
 
@@ -309,16 +345,28 @@ CongestionPolicy Fabric::policy() const {
   return policy_;
 }
 
-const TopologyIndex* Fabric::topology() const { return topology_.get(); }
+const TopologyIndex* Fabric::topology() const {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return topology_.get();
+}
+
+std::shared_ptr<const TopologyIndex> Fabric::shared_topology() const {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return topology_;
+}
 
 bool Fabric::has_topology() const {
   std::lock_guard<std::mutex> guard(mutex_);
   return topology_ != nullptr;
 }
 
+AuthorityGeneration Fabric::next_generation_locked() const {
+  return AuthorityGeneration::from_value(authority_generation_.value() + 1);
+}
+
 void Fabric::invalidate_generations_locked(FenceReason reason) {
   (void)reason;
-  authority_generation_ = AuthorityGeneration::from_value(authority_generation_.value() + 1);
+  authority_generation_ = next_generation_locked();
   intents_.clear();
   for (auto& entry : domains_) {
     if (is_authoritative(entry.second.state)) {
@@ -355,6 +403,12 @@ Result<PublisherRegistration> Fabric::register_publisher(PublisherId publisher, 
   registration.alive = true;
   registration.provenance = compute_provenance_id(ProvenanceKind::RemotePublisher, publisher, boot, epoch_,
                                                   registration.registered_tick);
+  const auto known = publishers_.find(publisher);
+  if (known != publishers_.end() && known->second.boot == boot) {
+    // The same incarnation registering again has not restarted its counters.
+    registration.last_generation = known->second.last_generation;
+    registration.last_sequence = known->second.last_sequence;
+  }
   publishers_[publisher] = registration;
   return registration;
 }
@@ -403,9 +457,9 @@ Result<FenceRecord> Fabric::fence_publisher_locked(PublisherId publisher, BootId
   record.publisher = publisher;
   record.boot = boot;
   const auto found = publishers_.find(publisher);
-  if (found != publishers_.end() && found->second.boot == boot) {
+  const bool registered = found != publishers_.end() && found->second.boot == boot;
+  if (registered) {
     record.last_generation = found->second.last_generation;
-    publishers_.erase(found);
   }
   record.reason = reason;
   record.issued_tick = clock_->now();
@@ -420,26 +474,46 @@ Result<FenceRecord> Fabric::fence_publisher_locked(PublisherId publisher, BootId
   hasher.update_u64(record.issued_tick);
   record.id = FenceId::from_value(hasher.finish().value);
 
-  fences_[publisher][boot] = record;
-  ++stats_.fences_issued;
-
-  // Evidence produced by the fenced incarnation stops being usable immediately.
-  for (auto iterator = evidence_.begin(); iterator != evidence_.end();) {
-    if (iterator->second.publisher == publisher && iterator->second.publisher_boot == boot) {
-      iterator = evidence_.erase(iterator);
-    } else {
-      ++iterator;
-    }
-  }
-
   if (durable_) {
     const MutationStamp stamp = make_stamp_locked(ProvenanceKind::Fence);
-    const VoidResult written = store_->append_fence(record, stamp);
+    VoidResult written = record_provenance_locked(record.provenance, ProvenanceKind::Fence, publisher, boot, stamp);
+    if (written.ok()) {
+      written = store_->append_fence(record, stamp);
+    }
     if (!written.ok()) {
       ++stats_.durability_failures;
       return written.status();
     }
     ++stats_.durability_commits;
+  }
+
+  if (registered) {
+    publishers_.erase(found);
+  }
+  fences_[publisher][boot] = record;
+  ++stats_.fences_issued;
+
+  // Evidence produced by the fenced incarnation stops being usable immediately,
+  // and so does every evaluation that may rest on it.
+  std::set<DomainId> affected;
+  bool dropped = false;
+  for (auto iterator = evidence_.begin(); iterator != evidence_.end();) {
+    if (iterator->second.publisher == publisher && iterator->second.publisher_boot == boot) {
+      const ResourceRecord* resource =
+          topology_ != nullptr ? topology_->resource(iterator->second.resource) : nullptr;
+      if (resource != nullptr) {
+        affected.insert(resource->domain);
+      }
+      dropped = true;
+      iterator = evidence_.erase(iterator);
+    } else {
+      ++iterator;
+    }
+  }
+  for (auto& entry : last_outcomes_) {
+    if (dropped && (topology_ == nullptr || affected.find(entry.first) != affected.end())) {
+      entry.second.updated.epoch = EpochId{};  // bound to no epoch: the planner refuses it
+    }
   }
   return record;
 }
@@ -489,6 +563,7 @@ Result<IngestReport> Fabric::ingest(EvidenceBatch batch) {
 
   IngestReport report;
   const Tick now = clock_->now();
+  bool window_swept = false;
   ++stats_.batches_ingested;
 
   for (EvidenceSample& sample : batch.samples) {
@@ -504,20 +579,13 @@ Result<IngestReport> Fabric::ingest(EvidenceBatch batch) {
       ++stats_.samples_epoch_mismatch;
       continue;
     }
+    if (!incarnation_admitted_locked(sample.publisher, sample.publisher_boot)) {
+      ++report.fenced;
+      ++report.rejected;
+      ++stats_.samples_fenced;
+      continue;
+    }
     const auto publisher = publishers_.find(sample.publisher);
-    if (publisher == publishers_.end() || !(publisher->second.boot == sample.publisher_boot)) {
-      ++report.fenced;
-      ++report.rejected;
-      ++stats_.samples_fenced;
-      continue;
-    }
-    const auto fenced = fences_.find(sample.publisher);
-    if (fenced != fences_.end() && fenced->second.find(sample.publisher_boot) != fenced->second.end()) {
-      ++report.fenced;
-      ++report.rejected;
-      ++stats_.samples_fenced;
-      continue;
-    }
     if (sample.generation < publisher->second.last_generation) {
       ++report.regressed;
       ++report.rejected;
@@ -533,6 +601,10 @@ Result<IngestReport> Fabric::ingest(EvidenceBatch batch) {
       const auto key = std::make_tuple(sample.resource.value(), sample.queue.value(),
                                        sample.publisher.value());
       const auto existing = evidence_.find(key);
+      if (existing == evidence_.end() && evidence_.size() >= options_.max_evidence_entries && !window_swept) {
+        drop_unusable_evidence_locked(now);
+        window_swept = true;
+      }
       if (existing == evidence_.end() && evidence_.size() >= options_.max_evidence_entries) {
         ++report.capacity_rejected;
         ++report.rejected;
@@ -541,7 +613,10 @@ Result<IngestReport> Fabric::ingest(EvidenceBatch batch) {
       }
       if (existing != evidence_.end()) {
         const EvidenceSample& previous = existing->second;
-        const bool newer_generation = sample.generation > previous.generation;
+        // Generations count within one incarnation: a restarted publisher
+        // begins again and still supersedes what its predecessor reported.
+        const bool newer_generation = !(sample.publisher_boot == previous.publisher_boot) ||
+                                      sample.generation > previous.generation;
         const bool same_generation = sample.generation == previous.generation;
         const bool newer_sequence =
             sample.sequence != 0 && previous.sequence != 0 && sample.sequence > previous.sequence;
@@ -572,6 +647,23 @@ Result<IngestReport> Fabric::ingest(EvidenceBatch batch) {
   return report;
 }
 
+void Fabric::drop_unusable_evidence_locked(Tick now) {
+  Tick max_age = policy_.freshness.default_max_age_ticks;
+  for (const ThresholdRule& rule : policy_.rules) {
+    max_age = std::max(max_age, policy_.max_age_for(rule.metric));
+  }
+  for (auto iterator = evidence_.begin(); iterator != evidence_.end();) {
+    const EvidenceSample& sample = iterator->second;
+    const TickAge age = tick_age(now, std::min(sample.observed_tick, sample.received_tick));
+    const bool outside = topology_ != nullptr && !topology_->contains(sample.resource);
+    if (outside || (!age.from_future && age.age > max_age)) {
+      iterator = evidence_.erase(iterator);
+    } else {
+      ++iterator;
+    }
+  }
+}
+
 Result<EvidenceBatch> Fabric::collect_evidence_locked(DomainId domain) const {
   EvidenceBatch batch;
   batch.epoch = epoch_;
@@ -590,10 +682,11 @@ Result<EvidenceBatch> Fabric::collect_evidence_locked(DomainId domain) const {
     if (!scope.empty() && scope.find(sample.resource) == scope.end()) {
       continue;
     }
-    batch.samples.push_back(sample);
     if (batch.samples.size() >= limits::kMaxEvidencePerBatch) {
-      break;
+      return Status(ErrCode::LimitExceeded, "the domain holds more current evidence than one evaluation may use",
+                    describe_ids(domain));
     }
+    batch.samples.push_back(sample);
   }
   batch.id = compute_batch_id(batch);
   return batch;
@@ -609,7 +702,30 @@ Result<EvaluationOutcome> Fabric::evaluate(const EvaluationRequest& request) {
   if (!open.ok()) {
     return open.status();
   }
-  return evaluate_locked(request.domain, request.evidence, nullptr);
+  if (request.epoch.valid() && !(request.epoch == epoch_)) {
+    return Status(ErrCode::EpochMismatch, "evaluation request belongs to another epoch");
+  }
+  if (request.authority.generation.valid() && !(request.authority.generation == authority_generation_)) {
+    return Status(ErrCode::GenerationMismatch, "evaluation request belongs to another authority generation");
+  }
+  // Supplied evidence passes the same gate as ingested evidence: only a
+  // registered incarnation that is not fenced may contribute.
+  EvidenceBatch batch = request.evidence;
+  batch.samples.erase(std::remove_if(batch.samples.begin(), batch.samples.end(),
+                                     [this](const EvidenceSample& sample) {
+                                       return !incarnation_admitted_locked(sample.publisher, sample.publisher_boot);
+                                     }),
+                      batch.samples.end());
+  return evaluate_locked(request.domain, batch, nullptr, request.only_resource);
+}
+
+bool Fabric::incarnation_admitted_locked(PublisherId publisher, BootId boot) const {
+  const auto registered = publishers_.find(publisher);
+  if (registered == publishers_.end() || !(registered->second.boot == boot)) {
+    return false;
+  }
+  const auto fenced = fences_.find(publisher);
+  return fenced == fences_.end() || fenced->second.find(boot) == fenced->second.end();
 }
 
 Result<EvaluationOutcome> Fabric::evaluate_cancellable(DomainId domain, const CancellationTokenPtr& token) {
@@ -618,15 +734,19 @@ Result<EvaluationOutcome> Fabric::evaluate_cancellable(DomainId domain, const Ca
   if (!open.ok()) {
     return open.status();
   }
+  return evaluate_window_locked(domain, token);
+}
+
+Result<EvaluationOutcome> Fabric::evaluate_window_locked(DomainId domain, const CancellationTokenPtr& token) {
   Result<EvidenceBatch> batch = collect_evidence_locked(domain);
   if (!batch.ok()) {
     return batch.status();
   }
-  return evaluate_locked(domain, batch.value(), token);
+  return evaluate_locked(domain, batch.value(), token, ResourceId{});
 }
 
 Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const EvidenceBatch& batch,
-                                                 const CancellationTokenPtr& token) {
+                                                 const CancellationTokenPtr& token, ResourceId only_resource) {
   if (token != nullptr && token->cancelled()) {
     ++stats_.cancellations;
     return cancelled_status();
@@ -647,6 +767,11 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
 
   const auto prior = domains_.find(domain);
   const DomainState prior_state = prior != domains_.end() ? prior->second : DomainState{};
+  const std::uint64_t max_domains =
+      std::min<std::uint64_t>(durable_ ? options_.store.max_domains : limits::kMaxDomains, limits::kMaxDomains);
+  if (prior == domains_.end() && domains_.size() >= max_domains) {
+    return Status(ErrCode::LimitExceeded, "domain count is at its bound", describe_ids(domain));
+  }
 
   EvaluationRequest request;
   request.domain = domain;
@@ -654,6 +779,7 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
   request.epoch = epoch_;
   request.authority = context.authority;
   request.now = now;
+  request.only_resource = only_resource;
 
   Result<EvaluationOutcome> outcome = CongestionEvaluator::evaluate(request, prior_state, context);
   if (!outcome.ok()) {
@@ -667,26 +793,11 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
     return cancelled_status();
   }
 
-  DomainState& slot = domains_[domain];
-  slot = outcome.value().updated;
-  ++stats_.evaluations;
-  if (outcome.value().transitioned) {
-    ++stats_.transitions;
-  }
-  if (!outcome.value().authoritative) {
-    // Nothing that was planned against a now non-authoritative domain may
-    // survive it.
-    intents_.erase(domain);
-  }
-
+  // The store decides first. Nothing below may be in force, or be counted, for
+  // an evaluation that is reported as failed. The transition is recorded before
+  // the state, so a refusal in between leaves the committed state as it was.
   if (durable_) {
     const MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalEvaluation);
-    VoidResult written = store_->put_domain_state(slot, stamp);
-    if (!written.ok()) {
-      ++stats_.durability_failures;
-      return written.status();
-    }
-    ++stats_.durability_commits;
     if (outcome.value().transitioned) {
       HistoryEntry entry;
       entry.domain = domain;
@@ -696,13 +807,30 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
       entry.evaluation = outcome.value().id;
       entry.epoch = epoch_;
       entry.reason = outcome.value().reason_code;
-      written = store_->append_history(entry, stamp);
-      if (!written.ok()) {
+      const VoidResult recorded = store_->append_history(entry, stamp);
+      if (!recorded.ok()) {
         ++stats_.durability_failures;
-        return written.status();
+        return recorded.status();
       }
       ++stats_.durability_commits;
     }
+    const VoidResult written = store_->put_domain_state(outcome.value().updated, stamp);
+    if (!written.ok()) {
+      ++stats_.durability_failures;
+      return written.status();
+    }
+    ++stats_.durability_commits;
+  }
+
+  domains_[domain] = outcome.value().updated;
+  ++stats_.evaluations;
+  if (outcome.value().transitioned) {
+    ++stats_.transitions;
+  }
+  if (!outcome.value().authoritative) {
+    // Nothing that was planned against a now non-authoritative domain may
+    // survive it.
+    intents_.erase(domain);
   }
 
   Explanation explanation;
@@ -717,7 +845,8 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
   explanation.epoch = epoch_;
   explanation.policy = policy_.id;
   explanation.policy_fingerprint = policy_.fingerprint;
-  explanation.authority = context.authority.granted;
+  explanation.authority =
+      AuthoritySet(context.authority.granted.bits() & ~context.authority.denied.bits());
   explanation.authority_generation = authority_generation_;
   explanation.topology_generation = outcome.value().topology_generation;
   explanation.capacity_generation = outcome.value().capacity_generation;
@@ -735,12 +864,12 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
   explanation.propagation = outcome.value().evidence.propagation;
   explanation.truncated_sections = outcome.value().evidence.truncated_sections;
 
-  if (explanations_.size() >= options_.max_explanations &&
+  if (!explanations_.empty() && explanations_.size() >= options_.max_explanations &&
       explanations_.find(domain) == explanations_.end()) {
     explanations_.erase(explanations_.begin());
   }
   explanations_[domain] = std::move(explanation);
-  if (last_outcomes_.size() >= options_.max_explanations &&
+  if (!last_outcomes_.empty() && last_outcomes_.size() >= options_.max_explanations &&
       last_outcomes_.find(domain) == last_outcomes_.end()) {
     last_outcomes_.erase(last_outcomes_.begin());
   }
@@ -752,20 +881,20 @@ Result<EvaluationOutcome> Fabric::evaluate_locked(DomainId domain, const Evidenc
 Result<InterventionPlan> Fabric::plan(DomainId domain) { return plan_cancellable(domain, nullptr); }
 
 Result<InterventionPlan> Fabric::plan_cancellable(DomainId domain, const CancellationTokenPtr& token) {
-  if (token != nullptr && token->cancelled()) {
-    ++stats_.cancellations;
-    return cancelled_status();
-  }
-
-  Result<EvaluationOutcome> outcome = evaluate_cancellable(domain, token);
-  if (!outcome.ok()) {
-    return outcome.status();
-  }
-
+  // One critical section: nothing may change authority, evidence or state
+  // between the evaluation and the plan that rests on it.
   std::lock_guard<std::mutex> guard(mutex_);
   const VoidResult open = ensure_open_locked();
   if (!open.ok()) {
     return open.status();
+  }
+  if (token != nullptr && token->cancelled()) {
+    ++stats_.cancellations;
+    return cancelled_status();
+  }
+  Result<EvaluationOutcome> outcome = evaluate_window_locked(domain, token);
+  if (!outcome.ok()) {
+    return outcome.status();
   }
   return plan_outcome_locked(domain, outcome.value());
 }
@@ -808,21 +937,19 @@ Result<InterventionPlan> Fabric::plan_outcome_locked(DomainId domain, const Eval
     }
     retained.push_back(intent);
   }
-  if (retained.size() > options_.max_active_interventions) {
-    retained.erase(retained.begin(),
-                   retained.begin() + static_cast<std::ptrdiff_t>(retained.size() -
-                                                                  options_.max_active_interventions));
-  }
 
-  for (const InterventionIntent& intent : plan.value().authorized) {
+  // The whole plan is durable before any of it is in force or counted.
+  std::uint64_t emitted = 0;
+  for (InterventionIntent& intent : plan.value().authorized) {
     // Bind every intent once more against the live authority vector. An intent
     // whose epoch, generation or policy no longer matches is dropped rather than
     // emitted.
     if (!intent.bound_to(context.authority)) {
       continue;
     }
+    intent.provenance = context.authority.provenance;
     retained.push_back(intent);
-    ++stats_.interventions_authorized;
+    ++emitted;
     if (durable_) {
       InterventionRecord record;
       record.id = intent.id;
@@ -839,7 +966,14 @@ Result<InterventionPlan> Fabric::plan_outcome_locked(DomainId domain, const Eval
       record.recorded_tick = intent.issued_tick;
       record.parameter = intent.parameter;
       const MutationStamp stamp = make_stamp_locked(ProvenanceKind::LocalEvaluation);
-      const VoidResult written = store_->append_intervention(record, stamp);
+      VoidResult written;
+      if (emitted == 1) {
+        written = record_provenance_locked(record.provenance, ProvenanceKind::LocalEvaluation, PublisherId{}, boot_,
+                                           stamp);
+      }
+      if (written.ok()) {
+        written = store_->append_intervention(record, stamp);
+      }
       if (!written.ok()) {
         ++stats_.durability_failures;
         return written.status();
@@ -847,6 +981,12 @@ Result<InterventionPlan> Fabric::plan_outcome_locked(DomainId domain, const Eval
       ++stats_.durability_commits;
     }
   }
+  if (retained.size() > options_.max_active_interventions) {
+    retained.erase(retained.begin(),
+                   retained.begin() + static_cast<std::ptrdiff_t>(retained.size() -
+                                                                  options_.max_active_interventions));
+  }
+  stats_.interventions_authorized += emitted;
   stats_.interventions_suppressed += plan.value().suppressed.size();
   intents_[domain] = std::move(retained);
 
@@ -944,89 +1084,73 @@ Result<EpochId> Fabric::advance_epoch(FenceReason reason) {
     return open.status();
   }
 
-  const Tick now = clock_->now();
-  const EpochId previous = epoch_;
-  epoch_ = EpochId::from_value(epoch_.value() + 1);
-  authority_generation_ = AuthorityGeneration::from_value(authority_generation_.value() + 1);
-  ++stats_.epoch_advances;
+  const EpochId next = EpochId::from_value(epoch_.value() + 1);
+  const AuthorityGeneration generation = next_generation_locked();
 
-  // Everything bound to the previous epoch is fenced: publishers, evidence,
-  // plans and generated intent.
-  std::vector<PublisherId> publishers;
-  publishers.reserve(publishers_.size());
-  for (const auto& entry : publishers_) {
-    publishers.push_back(entry.first);
-  }
-  std::sort(publishers.begin(), publishers.end());
-
-  std::vector<FenceRecord> records;
-  for (const PublisherId publisher : publishers) {
-    const PublisherRegistration registration = publishers_[publisher];
-    FenceRecord record;
-    record.epoch = previous;
-    record.publisher = publisher;
-    record.boot = registration.boot;
-    record.last_generation = registration.last_generation;
-    record.reason = reason;
-    record.issued_tick = now;
-    record.provenance = compute_provenance_id(ProvenanceKind::EpochAdvance, publisher, registration.boot,
-                                              previous, now);
-    record.detail = "epoch advanced; the incarnation must re-register";
-    Hasher hasher;
-    hasher.update_u64(record.epoch.value());
-    hasher.update_u64(record.publisher.value());
-    hasher.update_u64(record.boot.value());
-    hasher.update_u8(static_cast<std::uint8_t>(record.reason));
-    hasher.update_u64(record.issued_tick);
-    record.id = FenceId::from_value(hasher.finish().value);
-    records.push_back(record);
-  }
-  publishers_.clear();
-  evidence_.clear();
-  intents_.clear();
-
-  for (auto& entry : domains_) {
+  // Restored and current states alike lose their authority with the epoch.
+  std::map<DomainId, DomainState> demoted = domains_;
+  for (auto& entry : demoted) {
     if (is_authoritative(entry.second.state)) {
       entry.second.state = CongestionState::Stale;
     }
     entry.second.requires_revalidation = true;
     entry.second.candidate = CongestionState::Unknown;
     entry.second.candidate_streak = 0;
-    entry.second.epoch = epoch_;
-    entry.second.authority_generation = authority_generation_;
+    entry.second.epoch = next;
+    entry.second.authority_generation = generation;
+  }
+  if (durable_) {
+    const MutationStamp stamp = make_stamp_locked(ProvenanceKind::EpochAdvance);
+    for (const auto& entry : demoted) {
+      const VoidResult written = store_->put_domain_state(entry.second, stamp);
+      if (!written.ok()) {
+        ++stats_.durability_failures;
+        return written.status();
+      }
+      ++stats_.durability_commits;
+    }
   }
 
-  for (const FenceRecord& record : records) {
-    fences_[record.publisher][record.boot] = record;
-    ++stats_.fences_issued;
+  // Everything bound to the previous epoch is fenced: publishers, evidence,
+  // plans and generated intent. Every fence is durable before the epoch moves,
+  // so no crash can leave a new epoch that an old incarnation may still join.
+  std::vector<std::pair<PublisherId, BootId>> incarnations;
+  incarnations.reserve(publishers_.size());
+  for (const auto& entry : publishers_) {
+    incarnations.emplace_back(entry.first, entry.second.boot);
+  }
+  std::sort(incarnations.begin(), incarnations.end());
+  for (const auto& incarnation : incarnations) {
+    const Result<FenceRecord> fenced =
+        fence_publisher_locked(incarnation.first, incarnation.second, reason,
+                               "epoch advanced; the incarnation must re-register");
+    if (!fenced.ok()) {
+      return fenced.status();
+    }
   }
 
   if (durable_) {
-    const MutationStamp stamp = make_stamp_locked(ProvenanceKind::EpochAdvance);
-    VoidResult written = store_->advance_epoch(epoch_, boot_, open_report_.boot_counter, stamp);
+    MutationStamp stamp = make_stamp_locked(ProvenanceKind::EpochAdvance);
+    stamp.epoch = next;
+    stamp.generation = generation;
+    VoidResult written =
+        record_provenance_locked(stamp.provenance, ProvenanceKind::EpochAdvance, PublisherId{}, boot_, stamp);
+    if (written.ok()) {
+      written = store_->advance_epoch(next, boot_, open_report_.boot_counter, stamp);
+    }
     if (!written.ok()) {
       ++stats_.durability_failures;
       return written.status();
     }
     ++stats_.durability_commits;
-    for (const FenceRecord& record : records) {
-      written = store_->append_fence(record, stamp);
-      if (!written.ok()) {
-        ++stats_.durability_failures;
-        return written.status();
-      }
-      ++stats_.durability_commits;
-    }
-    for (const auto& entry : domains_) {
-      written = store_->put_domain_state(entry.second, stamp);
-      if (!written.ok()) {
-        ++stats_.durability_failures;
-        return written.status();
-      }
-      ++stats_.durability_commits;
-    }
   }
 
+  epoch_ = next;
+  authority_generation_ = generation;
+  ++stats_.epoch_advances;
+  domains_ = std::move(demoted);
+  evidence_.clear();
+  intents_.clear();
   return epoch_;
 }
 
@@ -1056,6 +1180,7 @@ VoidResult Fabric::close() {
   closed_ = true;
   if (durable_ && store_ != nullptr) {
     const VoidResult synced = store_->sync();
+    store_.reset();  // the state directory is free as soon as this returns
     if (!synced.ok()) {
       return synced;
     }

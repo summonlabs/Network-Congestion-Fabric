@@ -145,7 +145,7 @@ bool parse_metric_kind(std::string_view text, MetricKind& out) noexcept {
 }
 
 MetricValidation validate_metric_value(MetricKind kind, std::uint64_t value) noexcept {
-  if (kind == MetricKind::Unknown || kind == MetricKind::Count) {
+  if (kind == MetricKind::Unknown || static_cast<std::uint16_t>(kind) >= kMetricKindCount) {
     return MetricValidation{false, "unknown metric kind"};
   }
   const MetricDescriptor& descriptor = metric_descriptor(kind);

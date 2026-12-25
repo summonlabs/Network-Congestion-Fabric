@@ -39,8 +39,8 @@ struct HysteresisStep {
   CongestionState committed{CongestionState::Unknown};
   bool transitioned{false};
   /// Stable reason code: steady, escalate-pending, escalated, downgrade-pending,
-  /// downgraded, recovery-started, recovery-complete, hold-dwell-ro,
-  /// indeterminate, tick-regression.
+  /// downgraded, established, recovery-started, recovery-complete, hold-dwell,
+  /// hold-recovering, indeterminate, invalid-proposal, tick-regression.
   std::string_view reason{};
 };
 
